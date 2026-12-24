@@ -1,0 +1,6 @@
+{
+  "name": "MediaForge - Video Downloader, Compressor & Photo Editor",
+  "description": "Professional all-in-one multimedia suite for video compression, supported video downloading, photo editing, video trimming, format conversion, and social media resizing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

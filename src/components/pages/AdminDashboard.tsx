@@ -1,0 +1,1916 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { useApp } from '../../context/AppContext';
+import { apiFetch, setCsrfToken } from '../../config/api';
+
+interface RegisteredUserRecord {
+  id: string;
+  fullName: string;
+  email: string;
+  plan: 'free' | 'pro';
+  toolsUsedCount: number;
+  createdAt: string;
+  lastActiveAt: string;
+}
+
+interface ToolUsageSummary {
+  toolId: string;
+  toolName: string;
+  category: string;
+  totalUses: number;
+  openedCount: number;
+  completedCount: number;
+  uniqueUsersCount: number;
+  percentageShare: number;
+  lastUsedAt: string | null;
+}
+
+interface ToolUsageEvent {
+  id: string;
+  toolId: string;
+  toolName: string;
+  action: 'opened' | 'completed';
+  userEmail: string;
+  userName: string;
+  details?: string;
+  createdAt: string;
+}
+
+interface AdminDashboardResponse {
+  isDatabaseConnected?: boolean;
+  isCustomAdminPasscode?: boolean;
+  supabaseConnected: boolean;
+  supabaseProjectHost: string | null;
+  supabaseStatus?: {
+    configured: boolean;
+    hasUrl: boolean;
+    hasServiceRoleKey: boolean;
+    hasAnonKey: boolean;
+    usingServiceRole: boolean;
+    projectHost: string | null;
+    youtubeCookiesConfigured?: boolean;
+  };
+  schemaConnectedAt: string | null;
+  registeredUsers: RegisteredUserRecord[];
+  toolUsageAnalysis: ToolUsageSummary[];
+  recentUsageEvents: ToolUsageEvent[];
+  totals: {
+    totalRegisteredUsers: number;
+    totalToolUses: number;
+    totalCompletedToolJobs: number;
+    mostPopularTool: string;
+  };
+  limits?: {
+    freeMaxVideoUploadMB: number;
+    premiumMaxVideoUploadMB: number;
+    freeMaxImageUploadMB: number;
+    rateLimitRequestsPerMin: number;
+  };
+}
+
+const SUPABASE_SQL_SCHEMA = `-- Run this SQL in your Supabase Project SQL Editor (Safe & Non-Destructive)
+CREATE TABLE IF NOT EXISTS public.registered_users (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  full_name TEXT NOT NULL,
+  email TEXT UNIQUE NOT NULL,
+  password_hash TEXT,
+  plan TEXT NOT NULL DEFAULT 'free',
+  tools_used_count INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.registered_users
+  ADD COLUMN IF NOT EXISTS password_hash TEXT;
+
+CREATE TABLE IF NOT EXISTS public.tool_usage_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tool_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  action TEXT NOT NULL DEFAULT 'opened',
+  user_email TEXT,
+  user_name TEXT,
+  details TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.ai_generations (
+  id TEXT PRIMARY KEY,
+  user_id TEXT,
+  tool_type TEXT NOT NULL,
+  model_name TEXT NOT NULL,
+  provider TEXT,
+  license TEXT,
+  original_prompt TEXT,
+  enhanced_prompt TEXT,
+  input_preview TEXT,
+  output_url TEXT,
+  mime_type TEXT,
+  status TEXT NOT NULL DEFAULT 'completed',
+  error_message TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.ai_generations
+  ADD COLUMN IF NOT EXISTS mime_type TEXT,
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE TABLE IF NOT EXISTS public.platform_settings (
+  id TEXT PRIMARY KEY DEFAULT 'default',
+  admin_passcode_hash TEXT,
+  is_custom_admin_passcode BOOLEAN NOT NULL DEFAULT FALSE,
+  free_max_video_upload_mb INTEGER NOT NULL DEFAULT 300,
+  premium_max_video_upload_mb INTEGER NOT NULL DEFAULT 2048,
+  is_database_connected BOOLEAN NOT NULL DEFAULT FALSE,
+  schema_connected_at TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.user_sessions (
+  sid TEXT PRIMARY KEY,
+  sess JSONB NOT NULL,
+  expire TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_registered_users_email ON public.registered_users(email);
+CREATE INDEX IF NOT EXISTS idx_tool_usage_logs_tool_id ON public.tool_usage_logs(tool_id);
+CREATE INDEX IF NOT EXISTS idx_tool_usage_logs_created_at ON public.tool_usage_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_generations_user_id ON public.ai_generations(user_id);
+CREATE INDEX IF NOT EXISTS idx_ai_generations_created_at ON public.ai_generations(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_expire ON public.user_sessions(expire);
+
+ALTER TABLE public.registered_users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.tool_usage_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.ai_generations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.platform_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.user_sessions ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Allow app access to registered_users" ON public.registered_users;
+DROP POLICY IF EXISTS "Allow service role access to registered_users" ON public.registered_users;
+DROP POLICY IF EXISTS "Service role access registered_users" ON public.registered_users;
+CREATE POLICY "Allow service role access to registered_users"
+  ON public.registered_users FOR ALL
+  USING (auth.role() = 'service_role')
+  WITH CHECK (auth.role() = 'service_role');
+
+DROP POLICY IF EXISTS "Allow app access to tool_usage_logs" ON public.tool_usage_logs;
+DROP POLICY IF EXISTS "Allow service role access to tool_usage_logs" ON public.tool_usage_logs;
+DROP POLICY IF EXISTS "Service role access tool_usage_logs" ON public.tool_usage_logs;
+CREATE POLICY "Allow service role access to tool_usage_logs"
+  ON public.tool_usage_logs FOR ALL
+  USING (auth.role() = 'service_role')
+  WITH CHECK (auth.role() = 'service_role');
+
+DROP POLICY IF EXISTS "Allow app access to ai_generations" ON public.ai_generations;
+DROP POLICY IF EXISTS "Allow service role access to ai_generations" ON public.ai_generations;
+DROP POLICY IF EXISTS "Service role access ai_generations" ON public.ai_generations;
+CREATE POLICY "Allow service role access to ai_generations"
+  ON public.ai_generations FOR ALL
+  USING (auth.role() = 'service_role')
+  WITH CHECK (auth.role() = 'service_role');
+
+DROP POLICY IF EXISTS "Allow service role access to platform_settings" ON public.platform_settings;
+CREATE POLICY "Allow service role access to platform_settings"
+  ON public.platform_settings FOR ALL
+  USING (auth.role() = 'service_role')
+  WITH CHECK (auth.role() = 'service_role');
+
+DROP POLICY IF EXISTS "Allow service role access to user_sessions" ON public.user_sessions;
+CREATE POLICY "Allow service role access to user_sessions"
+  ON public.user_sessions FOR ALL
+  USING (auth.role() = 'service_role')
+  WITH CHECK (auth.role() = 'service_role');
+
+GRANT USAGE ON SCHEMA public TO service_role;
+GRANT ALL PRIVILEGES ON TABLE public.registered_users TO service_role;
+GRANT ALL PRIVILEGES ON TABLE public.tool_usage_logs TO service_role;
+GRANT ALL PRIVILEGES ON TABLE public.ai_generations TO service_role;
+GRANT ALL PRIVILEGES ON TABLE public.platform_settings TO service_role;
+GRANT ALL PRIVILEGES ON TABLE public.user_sessions TO service_role;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
+
+REVOKE ALL ON TABLE public.registered_users FROM anon, authenticated;
+REVOKE ALL ON TABLE public.tool_usage_logs FROM anon, authenticated;
+REVOKE ALL ON TABLE public.ai_generations FROM anon, authenticated;
+REVOKE ALL ON TABLE public.platform_settings FROM anon, authenticated;
+REVOKE ALL ON TABLE public.user_sessions FROM anon, authenticated;
+
+INSERT INTO storage.buckets (id, name, public)
+VALUES ('vidoclip-outputs', 'vidoclip-outputs', false)
+ON CONFLICT (id) DO NOTHING;`;
+
+export const AdminDashboard: React.FC = () => {
+  const { addToast, user, freeMaxVideoUploadMB, setFreeMaxVideoUploadMB, refreshSession } = useApp();
+  const [isCheckingSession, setIsCheckingSession] = useState(true);
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [setupConfirmInput, setSetupConfirmInput] = useState('');
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [isCustomPasscodeActive, setIsCustomPasscodeActive] = useState(false);
+  const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
+  const [activeTab, setActiveTab] = useState<'overview' | 'users' | 'activity' | 'database'>('overview');
+  const [data, setData] = useState<AdminDashboardResponse | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [isConnectingSchema, setIsConnectingSchema] = useState(false);
+  const [isTestingSupabase, setIsTestingSupabase] = useState(false);
+  const [supabaseTestMessage, setSupabaseTestMessage] = useState<string | null>(null);
+  const [isSavingQuotas, setIsSavingQuotas] = useState(false);
+
+  // Admin password change state
+  const [currentPasswordInput, setCurrentPasswordInput] = useState('');
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
+
+  // SQL Schema visibility is hidden by default until the user clicks to open it
+  const [isSchemaVisible, setIsSchemaVisible] = useState(false);
+
+  // Registered users filter & manual add state
+  const [userSearch, setUserSearch] = useState('');
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [isAddingUser, setIsAddingUser] = useState(false);
+
+  // Tool usage category filter
+  const [selectedCategory, setSelectedCategory] = useState<string>('All');
+
+  // Configurable limits state (Free Starter Max Video Upload up to 1000 MB)
+  const [freeVideoLimit, setFreeVideoLimit] = useState(freeMaxVideoUploadMB || 300);
+  const [proVideoLimit, setProVideoLimit] = useState(2048);
+
+  const isDatabaseConnected = Boolean(
+    data?.isDatabaseConnected || data?.schemaConnectedAt || data?.supabaseConnected
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([
+      apiFetch('/api/platform/config').then((res) => (res.ok ? res.json() : null)),
+      apiFetch('/api/auth/me').then((res) => (res.ok ? res.json() : null)),
+    ])
+      .then(([cfg, authStatus]) => {
+        if (cancelled) return;
+        if (cfg && typeof cfg.isCustomAdminPasscode === 'boolean') {
+          setIsCustomPasscodeActive(cfg.isCustomAdminPasscode);
+        }
+        if (cfg && typeof cfg.needsAdminSetup === 'boolean') {
+          setNeedsAdminSetup(cfg.needsAdminSetup);
+        }
+        if (authStatus?.csrfToken) {
+          setCsrfToken(authStatus.csrfToken);
+        }
+        if (authStatus?.admin?.authenticated) {
+          setIsAuthenticated(true);
+        }
+      })
+      .catch(() => {
+        // Ignore config check error
+      })
+      .finally(() => {
+        if (!cancelled) setIsCheckingSession(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const getAdminHeaders = (withJson = false): Record<string, string> => {
+    const headers: Record<string, string> = {};
+    if (withJson) headers['Content-Type'] = 'application/json';
+    return headers;
+  };
+
+  const fetchDashboardData = async (silent = false) => {
+    if (!silent) setIsLoading(true);
+    try {
+      const res = await apiFetch('/api/admin/dashboard');
+      if (res.status === 401) {
+        setIsAuthenticated(false);
+        setData(null);
+        return;
+      }
+      if (!res.ok) throw new Error('Failed to load admin dashboard data');
+      const payload: AdminDashboardResponse = await res.json();
+      setData(payload);
+      if (typeof payload.isCustomAdminPasscode === 'boolean') {
+        setIsCustomPasscodeActive(payload.isCustomAdminPasscode);
+      }
+      if (payload.limits && !silent) {
+        const loadedFreeLimit = payload.limits.freeMaxVideoUploadMB || 300;
+        setFreeVideoLimit(loadedFreeLimit);
+        setFreeMaxVideoUploadMB(loadedFreeLimit);
+        setProVideoLimit(payload.limits.premiumMaxVideoUploadMB || 2048);
+      }
+    } catch {
+      if (!silent) {
+        addToast('error', 'Unable to load admin dashboard data');
+      }
+    } finally {
+      if (!silent) setIsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    fetchDashboardData();
+
+    const handleRealtimeDatabaseEvent = () => {
+      fetchDashboardData(true);
+    };
+
+    window.addEventListener('vidoclip_db_updated', handleRealtimeDatabaseEvent);
+    window.addEventListener('storage', handleRealtimeDatabaseEvent);
+    window.addEventListener('focus', handleRealtimeDatabaseEvent);
+
+    let channel: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel('vidoclip_db_channel');
+        channel.onmessage = () => {
+          fetchDashboardData(true);
+        };
+      }
+    } catch {
+      // Ignore broadcast channel errors
+    }
+
+    const pollInterval = window.setInterval(() => {
+      fetchDashboardData(true);
+    }, 4000);
+
+    return () => {
+      window.removeEventListener('vidoclip_db_updated', handleRealtimeDatabaseEvent);
+      window.removeEventListener('storage', handleRealtimeDatabaseEvent);
+      window.removeEventListener('focus', handleRealtimeDatabaseEvent);
+      window.clearInterval(pollInterval);
+      if (channel) {
+        channel.close();
+      }
+    };
+  }, [isAuthenticated]);
+
+  const handleInitialSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const nextPass = pinInput.trim();
+    const confirmPass = setupConfirmInput.trim();
+    if (!nextPass || nextPass.length < 6) {
+      addToast('error', 'Password too short', 'Administrator password must be at least 6 characters long.');
+      return;
+    }
+    if (nextPass !== confirmPass) {
+      addToast('error', 'Passwords do not match', 'Please enter the same password in both fields.');
+      return;
+    }
+
+    setIsLoggingIn(true);
+    try {
+      const res = await apiFetch('/api/admin/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: nextPass }),
+      });
+      const payload = await res.json().catch(() => null);
+      if (res.ok && payload?.authenticated) {
+        setIsCustomPasscodeActive(true);
+        setNeedsAdminSetup(false);
+        if (payload?.csrfToken) setCsrfToken(payload.csrfToken);
+        setPinInput('');
+        setSetupConfirmInput('');
+        setIsAuthenticated(true);
+        addToast('success', 'Administrator password set', 'Admin console is now configured and unlocked.');
+      } else {
+        addToast('error', 'Setup failed', payload?.error || 'Could not set initial administrator password.');
+      }
+    } catch {
+      addToast('error', 'Unable to save initial administrator password');
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = pinInput.trim();
+    if (!cleaned) {
+      addToast('error', 'Please enter the administrator password');
+      return;
+    }
+
+    setIsLoggingIn(true);
+    try {
+      const res = await apiFetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: cleaned }),
+      });
+      const payload = await res.json().catch(() => null);
+      if (res.ok && payload?.authenticated) {
+        if (typeof payload?.isCustomAdminPasscode === 'boolean') {
+          setIsCustomPasscodeActive(payload.isCustomAdminPasscode);
+        }
+        setNeedsAdminSetup(false);
+        if (payload?.csrfToken) setCsrfToken(payload.csrfToken);
+        setPinInput('');
+        setIsAuthenticated(true);
+        addToast('success', 'Admin console unlocked');
+      } else {
+        if (payload?.needsAdminSetup) {
+          setNeedsAdminSetup(true);
+        }
+        addToast(
+          'error',
+          'Authentication failed',
+          payload?.error || 'Please verify your administrator password and try again.'
+        );
+      }
+    } catch {
+      addToast('error', 'Unable to verify administrator password');
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleChangeAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const currentPass = currentPasswordInput.trim();
+    const nextPass = newPasswordInput.trim();
+    const confirmPass = confirmPasswordInput.trim();
+
+    if (!currentPass) {
+      addToast('error', 'Current password required', 'Enter your current administrator password.');
+      return;
+    }
+    if (!nextPass || nextPass.length < 6) {
+      addToast('error', 'Password too short', 'New password must be at least 6 characters long.');
+      return;
+    }
+    if (nextPass !== confirmPass) {
+      addToast('error', 'Passwords do not match', 'Please ensure both password fields match.');
+      return;
+    }
+
+    setIsUpdatingPassword(true);
+    try {
+      const res = await apiFetch('/api/admin/password', {
+        method: 'POST',
+        headers: getAdminHeaders(true),
+        body: JSON.stringify({
+          currentPasscode: currentPass,
+          newPasscode: nextPass,
+        }),
+      });
+      const payload = await res.json();
+      if (!res.ok || !payload.success) {
+        addToast('error', 'Password update failed', payload.error || 'Could not update password');
+        return;
+      }
+
+      if (payload.csrfToken) {
+        setCsrfToken(payload.csrfToken);
+      }
+      setCurrentPasswordInput('');
+      setNewPasswordInput('');
+      setConfirmPasswordInput('');
+      setIsCustomPasscodeActive(Boolean(payload.isCustomAdminPasscode));
+      addToast('success', 'Admin password updated', 'Your new admin dashboard password is now active.');
+      await fetchDashboardData(true);
+    } catch {
+      addToast('error', 'Could not update admin dashboard password');
+    } finally {
+      setIsUpdatingPassword(false);
+    }
+  };
+
+  const handleAdminLogout = async () => {
+    try {
+      await apiFetch('/api/admin/logout', { method: 'POST' });
+    } catch {
+      // Proceed locking the UI even if network fails
+    }
+    setIsAuthenticated(false);
+    setData(null);
+    await refreshSession();
+    addToast('info', 'Admin session ended', 'Admin Console has been locked and logged out.');
+  };
+
+  const handleTestSupabase = async () => {
+    setIsTestingSupabase(true);
+    try {
+      const res = await apiFetch('/api/admin/test-supabase', {
+        method: 'POST',
+        headers: getAdminHeaders(),
+      });
+      const result = await res.json().catch(() => null);
+      if (!res.ok || !result) {
+        throw new Error(result?.error || 'Supabase connection test failed');
+      }
+      setSupabaseTestMessage(result.message || null);
+      if (result.tablesReady) {
+        addToast('success', 'Supabase Connected', result.message);
+      } else {
+        addToast('info', 'Supabase Schema Check', result.message);
+      }
+      await fetchDashboardData(true);
+    } catch (err) {
+      addToast('error', 'Connection Test Failed', err instanceof Error ? err.message : 'Unable to reach Supabase');
+    } finally {
+      setIsTestingSupabase(false);
+    }
+  };
+
+  const handleConnectDatabaseSchema = async () => {
+    setIsConnectingSchema(true);
+    try {
+      const activeFrontendUser = user;
+
+      const res = await apiFetch('/api/admin/connect-schema', {
+        method: 'POST',
+        headers: getAdminHeaders(true),
+        body: JSON.stringify({
+          activeUser: activeFrontendUser
+            ? {
+                name: activeFrontendUser.name,
+                email: activeFrontendUser.email,
+                plan: activeFrontendUser.plan,
+              }
+            : null,
+        }),
+      });
+      if (!res.ok) throw new Error('Schema connection failed');
+      const result = await res.json();
+      setSupabaseTestMessage(result.message || null);
+      addToast(
+        result.tablesReady ? 'success' : 'info',
+        result.tablesReady ? 'Connected & Synced' : 'Schema Update Needed',
+        result.message || 'Frontend, backend, database tables, and admin dashboard updated.'
+      );
+      await fetchDashboardData();
+    } catch {
+      addToast('error', 'Failed to connect database schema');
+    } finally {
+      setIsConnectingSchema(false);
+    }
+  };
+
+  const handleSaveQuotaSettings = async (customFreeLimit?: number, customProLimit?: number) => {
+    const nextFree = customFreeLimit ?? freeVideoLimit;
+    const nextPro = customProLimit ?? proVideoLimit;
+    setIsSavingQuotas(true);
+    try {
+      const res = await apiFetch('/api/admin/limits', {
+        method: 'POST',
+        headers: getAdminHeaders(true),
+        body: JSON.stringify({
+          freeMaxVideoUploadMB: nextFree,
+          premiumMaxVideoUploadMB: nextPro,
+        }),
+      });
+      if (!res.ok) throw new Error('Failed to save platform limits');
+      const payload = await res.json();
+      const savedFree = payload?.limits?.freeMaxVideoUploadMB ?? nextFree;
+      const savedPro = payload?.limits?.premiumMaxVideoUploadMB ?? nextPro;
+      setFreeVideoLimit(savedFree);
+      setProVideoLimit(savedPro);
+      setFreeMaxVideoUploadMB(savedFree);
+      addToast(
+        'success',
+        'Platform limits updated',
+        `Free Starter Max Video Upload: ${savedFree} MB · Pro limit: ${savedPro} MB`
+      );
+      await fetchDashboardData(true);
+    } catch {
+      addToast('error', 'Could not save quota settings');
+    } finally {
+      setIsSavingQuotas(false);
+    }
+  };
+
+  const handleAddUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newUserName.trim() || !newUserEmail.trim()) {
+      addToast('error', 'Please enter both full name and email address');
+      return;
+    }
+
+    setIsAddingUser(true);
+    try {
+      const res = await apiFetch('/api/users/register', {
+        method: 'POST',
+        headers: getAdminHeaders(true),
+        body: JSON.stringify({
+          fullName: newUserName.trim(),
+          email: newUserEmail.trim(),
+          plan: 'free',
+        }),
+      });
+      if (!res.ok) throw new Error('Failed to register user');
+      setNewUserName('');
+      setNewUserEmail('');
+      addToast('success', 'User registered', 'User saved and synced with database.');
+      await fetchDashboardData();
+    } catch {
+      addToast('error', 'Failed to add user');
+    } finally {
+      setIsAddingUser(false);
+    }
+  };
+
+  const handleResetSingleUser = async (emailOrId: string, displayName: string) => {
+    try {
+      const res = await apiFetch(`/api/admin/users/${encodeURIComponent(emailOrId)}/reset`, {
+        method: 'POST',
+        headers: getAdminHeaders(),
+      });
+      if (!res.ok) throw new Error('Reset failed');
+      addToast('success', 'User usage reset', `Reset tool usage count to 0 for ${displayName}.`);
+      await fetchDashboardData();
+    } catch {
+      addToast('error', 'Could not reset user usage');
+    }
+  };
+
+  const handleDeleteSingleUser = async (emailOrId: string, displayName: string) => {
+    try {
+      const res = await apiFetch(`/api/admin/users/${encodeURIComponent(emailOrId)}`, {
+        method: 'DELETE',
+        headers: getAdminHeaders(),
+      });
+      if (!res.ok) throw new Error('Delete failed');
+      addToast('info', 'User deleted', `${displayName} has been removed.`);
+      await fetchDashboardData();
+    } catch {
+      addToast('error', 'Could not delete user');
+    }
+  };
+
+  const handleDeleteAllUsers = async () => {
+    try {
+      const res = await apiFetch('/api/admin/users', {
+        method: 'DELETE',
+        headers: getAdminHeaders(),
+      });
+      if (!res.ok) throw new Error('Delete all users failed');
+      addToast('info', 'All users deleted', 'Cleared all registered user records.');
+      await fetchDashboardData();
+    } catch {
+      addToast('error', 'Could not delete all users');
+    }
+  };
+
+  const handleResetSingleTool = async (toolId: string, toolName: string) => {
+    try {
+      const res = await apiFetch(`/api/admin/tools/${encodeURIComponent(toolId)}/reset`, {
+        method: 'POST',
+        headers: getAdminHeaders(),
+      });
+      if (!res.ok) throw new Error('Reset tool failed');
+      addToast('success', 'Tool stats reset', `Cleared usage counts for ${toolName}.`);
+      await fetchDashboardData();
+    } catch {
+      addToast('error', 'Could not reset tool stats');
+    }
+  };
+
+  const handleResetAllTools = async () => {
+    try {
+      const res = await apiFetch('/api/admin/tools/reset-all', {
+        method: 'POST',
+        headers: getAdminHeaders(),
+      });
+      if (!res.ok) throw new Error('Reset all tools failed');
+      addToast('info', 'All tool stats reset', 'All tool counters have been reset to zero.');
+      await fetchDashboardData();
+    } catch {
+      addToast('error', 'Could not reset all tool stats');
+    }
+  };
+
+  const handleDeleteSingleActivity = async (eventId: string) => {
+    try {
+      const res = await apiFetch(`/api/admin/usage-events/${encodeURIComponent(eventId)}`, {
+        method: 'DELETE',
+        headers: getAdminHeaders(),
+      });
+      if (!res.ok) throw new Error('Delete event failed');
+      addToast('info', 'Activity item deleted', 'Removed usage log entry.');
+      await fetchDashboardData();
+    } catch {
+      addToast('error', 'Could not delete activity entry');
+    }
+  };
+
+  const handleClearAllActivity = async () => {
+    try {
+      const res = await apiFetch('/api/admin/usage-events', {
+        method: 'DELETE',
+        headers: getAdminHeaders(),
+      });
+      if (!res.ok) throw new Error('Clear activity failed');
+      addToast('info', 'Activity log cleared', 'All tool usage activity records removed.');
+      await fetchDashboardData();
+    } catch {
+      addToast('error', 'Could not clear activity log');
+    }
+  };
+
+  const handleResetEntireDashboard = async () => {
+    try {
+      const res = await apiFetch('/api/admin/reset-all', {
+        method: 'POST',
+        headers: getAdminHeaders(),
+      });
+      if (!res.ok) throw new Error('Full reset failed');
+      addToast('info', 'Dashboard reset complete', 'All users, tool stats, and activity logs have been reset.');
+      await fetchDashboardData();
+    } catch {
+      addToast('error', 'Could not reset dashboard');
+    }
+  };
+
+  const handleExportUsersCsv = () => {
+    const users = data?.registeredUsers || [];
+    if (users.length === 0) {
+      addToast('info', 'No registered users to export');
+      return;
+    }
+
+    const headers = ['Full Name', 'Email Address', 'Plan', 'Tools Used Count', 'Registered At', 'Last Active At'];
+    const rows = users.map((u) => [
+      `"${u.fullName.replace(/"/g, '""')}"`,
+      `"${u.email.replace(/"/g, '""')}"`,
+      u.plan,
+      String(u.toolsUsedCount),
+      u.createdAt,
+      u.lastActiveAt,
+    ]);
+    const csvContent = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.setAttribute('download', `vidoclip_registered_users_${new Date().toISOString().slice(0, 10)}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    addToast('success', 'CSV exported', `Downloaded ${users.length} registered user records.`);
+  };
+
+  const handleCopySql = () => {
+    navigator.clipboard.writeText(SUPABASE_SQL_SCHEMA);
+    addToast('success', 'SQL schema copied', 'Paste and run in your Supabase SQL Editor.');
+  };
+
+  const filteredUsers = useMemo(() => {
+    const list = data?.registeredUsers || [];
+    const q = userSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (u) => u.fullName.toLowerCase().includes(q) || u.email.toLowerCase().includes(q)
+    );
+  }, [data?.registeredUsers, userSearch]);
+
+  const filteredTools = useMemo(() => {
+    const list = data?.toolUsageAnalysis || [];
+    if (selectedCategory === 'All') return list;
+    return list.filter((t) => t.category === selectedCategory);
+  }, [data?.toolUsageAnalysis, selectedCategory]);
+
+  const categories = useMemo(() => {
+    const set = new Set<string>(['All']);
+    (data?.toolUsageAnalysis || []).forEach((t) => set.add(t.category));
+    return Array.from(set);
+  }, [data?.toolUsageAnalysis]);
+
+  const formatDateTime = (iso: string | null) => {
+    if (!iso) return 'Never';
+    try {
+      return new Date(iso).toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      return iso;
+    }
+  };
+
+  const activeSectionLabel =
+    activeTab === 'overview'
+      ? 'Overview, Upload Quotas & Tool Analytics'
+      : activeTab === 'users'
+      ? 'Registered Users'
+      : activeTab === 'activity'
+      ? 'Activity Log'
+      : 'Database, Quotas & Security';
+
+  const renderUploadQuotasCard = () => (
+    <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-6 space-y-5">
+      <div className="border-b border-slate-800 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h3 className="text-base font-bold text-white">Platform Upload Quotas</h3>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Increase the Free Starter Max Video Upload up to 1000 MB and save to apply across the website.
+          </p>
+        </div>
+        <button
+          onClick={() => handleSaveQuotaSettings(300, 2048)}
+          disabled={isSavingQuotas}
+          className="px-3 py-1.5 rounded-lg bg-[#080B16] hover:bg-slate-800 text-slate-300 border border-slate-800 text-xs font-medium cursor-pointer disabled:opacity-50 self-start sm:self-auto"
+        >
+          Reset Quotas
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <div className="space-y-2 p-4 rounded-xl bg-[#080B16] border border-slate-800">
+          <div className="flex justify-between text-xs font-semibold text-slate-200">
+            <span>Free Starter Max Video Upload</span>
+            <span className="font-mono tabular-nums text-cyan-400 text-sm font-bold">
+              {freeVideoLimit} MB
+            </span>
+          </div>
+          <input
+            type="range"
+            min="50"
+            max="1000"
+            step="50"
+            value={freeVideoLimit}
+            onChange={(e) => setFreeVideoLimit(parseInt(e.target.value, 10))}
+            className="w-full accent-cyan-400 cursor-pointer"
+          />
+          <div className="flex justify-between text-[11px] text-slate-400 font-mono tabular-nums">
+            <span>50 MB</span>
+            <span>300 MB</span>
+            <span>500 MB</span>
+            <span>1000 MB</span>
+          </div>
+        </div>
+
+        <div className="space-y-2 p-4 rounded-xl bg-[#080B16] border border-slate-800">
+          <div className="flex justify-between text-xs font-semibold text-slate-200">
+            <span>Creator Pro Max Video Upload (When Available)</span>
+            <span className="font-mono tabular-nums text-cyan-400 text-sm font-bold">
+              {proVideoLimit} MB
+            </span>
+          </div>
+          <input
+            type="range"
+            min="1000"
+            max="5000"
+            step="250"
+            value={proVideoLimit}
+            onChange={(e) => setProVideoLimit(parseInt(e.target.value, 10))}
+            className="w-full accent-cyan-400 cursor-pointer"
+          />
+          <div className="flex justify-between text-[11px] text-slate-400 font-mono tabular-nums">
+            <span>1000 MB</span>
+            <span>3000 MB</span>
+            <span>5000 MB</span>
+          </div>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between gap-3 pt-1">
+        <span className="text-xs text-slate-400">
+          Active Free Starter Upload Limit: <strong className="text-cyan-400 font-mono">{freeMaxVideoUploadMB} MB</strong>
+        </span>
+        <button
+          onClick={() => handleSaveQuotaSettings()}
+          disabled={isSavingQuotas}
+          className="px-5 py-2.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold rounded-lg text-xs transition-colors cursor-pointer disabled:opacity-50"
+        >
+          {isSavingQuotas ? 'Saving...' : 'Save Quota Settings'}
+        </button>
+      </div>
+    </div>
+  );
+
+  const renderAdminPasswordSettingsCard = () => (
+    <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-6 space-y-5">
+      <div className="border-b border-slate-800 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h3 className="text-base font-bold text-white">Change Admin Dashboard Password</h3>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Update the password required to unlock this Admin Console.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="px-2.5 py-1 rounded text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+            Admin Password Protected
+          </span>
+        </div>
+      </div>
+
+      <form onSubmit={handleChangeAdminPassword} className="space-y-4">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="space-y-1.5">
+            <label className="block text-xs font-semibold text-slate-300">
+              Current Password
+            </label>
+            <input
+              type="password"
+              required
+              value={currentPasswordInput}
+              onChange={(e) => setCurrentPasswordInput(e.target.value)}
+              placeholder="Enter current password"
+              className="w-full px-3.5 py-2.5 rounded-lg bg-[#080B16] border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-semibold text-slate-300">
+              New Admin Password
+            </label>
+            <div className="relative">
+              <input
+                type={showNewPassword ? 'text' : 'password'}
+                required
+                minLength={6}
+                value={newPasswordInput}
+                onChange={(e) => setNewPasswordInput(e.target.value)}
+                placeholder="At least 6 characters"
+                className="w-full pl-3.5 pr-12 py-2.5 rounded-lg bg-[#080B16] border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400"
+              />
+              <button
+                type="button"
+                onClick={() => setShowNewPassword((prev) => !prev)}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-semibold text-slate-400 hover:text-white cursor-pointer"
+              >
+                {showNewPassword ? 'Hide' : 'Show'}
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-semibold text-slate-300">
+              Confirm New Password
+            </label>
+            <input
+              type={showNewPassword ? 'text' : 'password'}
+              required
+              minLength={6}
+              value={confirmPasswordInput}
+              onChange={(e) => setConfirmPasswordInput(e.target.value)}
+              placeholder="Re-enter new password"
+              className="w-full px-3.5 py-2.5 rounded-lg bg-[#080B16] border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400"
+            />
+          </div>
+        </div>
+
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            disabled={isUpdatingPassword}
+            className="px-5 py-2.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold rounded-lg text-xs transition-colors cursor-pointer disabled:opacity-50"
+          >
+            {isUpdatingPassword ? 'Updating Password...' : 'Update Admin Password'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+
+  if (isCheckingSession) {
+    return (
+      <div className="max-w-md mx-auto px-4 py-20 animate-in fade-in font-[Poppins]">
+        <div className="bg-[#0F172A] rounded-2xl p-8 border border-slate-800 text-center space-y-2">
+          <p className="text-xs font-medium text-cyan-400">vidoclip Administration</p>
+          <p className="text-sm text-slate-300">Verifying administrator session...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <div className="max-w-md mx-auto px-4 py-20 animate-in fade-in font-[Poppins]">
+        <div className="bg-[#0F172A] rounded-2xl p-8 border border-slate-800 space-y-6">
+          <div className="space-y-1.5">
+            <p className="text-xs font-medium text-cyan-400">vidoclip Administration</p>
+            <h2 className="text-2xl font-bold text-white tracking-tight">
+              {needsAdminSetup ? 'Initial Admin Setup' : 'Admin Console'}
+            </h2>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              {needsAdminSetup
+                ? 'Set a strong administrator password (minimum 6 characters) or configure ADMIN_PASSCODE in server secrets to protect this Admin Console.'
+                : 'Enter your administrator password to manage registered users, inspect tool usage analytics, adjust upload quotas, and configure database connections.'}
+            </p>
+          </div>
+
+          {needsAdminSetup ? (
+            <form onSubmit={handleInitialSetup} className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-300">
+                  Create Administrator Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={pinInput}
+                  onChange={(e) => setPinInput(e.target.value)}
+                  placeholder="Minimum 6 characters"
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-700 bg-[#080B16] text-white focus:border-cyan-400 text-sm focus:outline-none"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-300">
+                  Confirm Administrator Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={setupConfirmInput}
+                  onChange={(e) => setSetupConfirmInput(e.target.value)}
+                  placeholder="Re-enter password"
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-700 bg-[#080B16] text-white focus:border-cyan-400 text-sm focus:outline-none"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={isLoggingIn}
+                className="w-full py-2.5 px-4 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold rounded-xl text-sm transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {isLoggingIn ? 'Configuring...' : 'Create Password & Unlock Console'}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleLogin} className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-300">
+                  Administrator Password
+                </label>
+                <input
+                  type="password"
+                  value={pinInput}
+                  onChange={(e) => setPinInput(e.target.value)}
+                  placeholder="Enter your administrator password"
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-700 bg-[#080B16] text-white focus:border-cyan-400 text-sm focus:outline-none"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={isLoggingIn}
+                className="w-full py-2.5 px-4 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold rounded-xl text-sm transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {isLoggingIn ? 'Verifying...' : 'Sign In to Admin Console'}
+              </button>
+              <p className="text-xs text-slate-400">
+                Protected by server-side password authentication{isCustomPasscodeActive ? ' and signed session tokens' : ''}.
+              </p>
+            </form>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#080B16] text-slate-100 font-[Poppins]">
+      <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
+        {/* Top Bar Contract: Breadcrumb trail on left, primary actions on right */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-slate-800">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-xs text-slate-400">
+              <span>Admin Console</span>
+              <span aria-hidden="true">/</span>
+              <span className="text-slate-200 font-medium">{activeSectionLabel}</span>
+              <span aria-hidden="true">·</span>
+              <span className={isDatabaseConnected ? 'text-emerald-400 font-semibold' : 'text-slate-400'}>
+                {data?.supabaseConnected
+                  ? `Connected (${data.supabaseProjectHost || 'Supabase'})`
+                  : isDatabaseConnected
+                  ? 'Connected (Frontend · Backend · Database Tables)'
+                  : 'Database Standby'}
+              </span>
+            </div>
+            <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
+              Platform Administration & Analytics
+            </h1>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              onClick={handleConnectDatabaseSchema}
+              disabled={isConnectingSchema}
+              className={`px-4 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                isDatabaseConnected
+                  ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40'
+                  : 'bg-cyan-500 hover:bg-cyan-400 text-slate-950'
+              }`}
+            >
+              {isConnectingSchema
+                ? 'Connecting...'
+                : isDatabaseConnected
+                ? 'Connected'
+                : 'Connect Database Schema'}
+            </button>
+            <button
+              onClick={() => fetchDashboardData()}
+              disabled={isLoading}
+              className="px-3.5 py-2 bg-[#0F172A] hover:bg-slate-800 text-slate-200 border border-slate-800 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {isLoading ? 'Refreshing...' : 'Refresh'}
+            </button>
+            <button
+              onClick={handleResetEntireDashboard}
+              className="px-3.5 py-2 bg-[#0F172A] hover:bg-rose-950/50 text-rose-300 border border-slate-800 hover:border-rose-800/60 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Reset All Data
+            </button>
+            <button
+              onClick={handleAdminLogout}
+              className="px-3.5 py-2 bg-[#0F172A] hover:bg-slate-800 text-slate-400 hover:text-white border border-slate-800 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Sign Out Admin
+            </button>
+          </div>
+        </div>
+
+        {/* Workspace Layout: Sidebar Navigation (240px on desktop) + Main Content Viewport */}
+        <div className="pt-6 grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-8 items-start">
+          {/* Sidebar Navigation */}
+          <aside className="bg-[#0F172A] border border-slate-800 rounded-xl p-3 space-y-6">
+            <nav className="flex lg:flex-col gap-1 overflow-x-auto">
+              <button
+                onClick={() => setActiveTab('overview')}
+                className={`w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
+                  activeTab === 'overview'
+                    ? 'bg-cyan-500 text-slate-950'
+                    : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
+                }`}
+              >
+                <span>Tool Usage Analysis</span>
+                <span className="font-mono tabular-nums text-[11px]">8</span>
+              </button>
+
+              <button
+                onClick={() => setActiveTab('users')}
+                className={`w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
+                  activeTab === 'users'
+                    ? 'bg-cyan-500 text-slate-950'
+                    : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
+                }`}
+              >
+                <span>Registered Users</span>
+                <span className="font-mono tabular-nums text-[11px]">
+                  {data?.totals.totalRegisteredUsers ?? 0}
+                </span>
+              </button>
+
+              <button
+                onClick={() => setActiveTab('activity')}
+                className={`w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
+                  activeTab === 'activity'
+                    ? 'bg-cyan-500 text-slate-950'
+                    : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
+                }`}
+              >
+                <span>Usage Activity Log</span>
+                <span className="font-mono tabular-nums text-[11px]">
+                  {(data?.recentUsageEvents || []).length}
+                </span>
+              </button>
+
+              <button
+                onClick={() => setActiveTab('database')}
+                className={`w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
+                  activeTab === 'database'
+                    ? 'bg-cyan-500 text-slate-950'
+                    : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
+                }`}
+              >
+                <span>Database & Quotas</span>
+                <span className="font-mono tabular-nums text-[11px]">SQL</span>
+              </button>
+            </nav>
+
+            <div className="hidden lg:block pt-4 border-t border-slate-800 px-2 space-y-2 text-xs">
+              <div className="text-slate-400 font-medium">Database Connection</div>
+              <div className={isDatabaseConnected ? 'text-emerald-400 font-semibold' : 'text-slate-200 font-semibold'}>
+                {isDatabaseConnected ? 'Connected' : 'Ready to Connect'}
+              </div>
+              {data?.schemaConnectedAt && (
+                <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                  Synced {formatDateTime(data.schemaConnectedAt)}
+                </div>
+              )}
+              <button
+                onClick={() => {
+                  setActiveTab('database');
+                  setIsSchemaVisible(true);
+                }}
+                className="text-cyan-400 hover:underline text-xs font-medium pt-1 inline-block cursor-pointer"
+              >
+                Open SQL Schema
+              </button>
+            </div>
+          </aside>
+
+          {/* Main Content Viewport */}
+          <div className="space-y-6 min-w-0">
+            {/* KPI Metric Strip - Single elevation, tabular numerals */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+              <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-5 space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-slate-400 font-medium">Registered Users</span>
+                  {(data?.totals.totalRegisteredUsers ?? 0) > 0 && (
+                    <button
+                      onClick={handleDeleteAllUsers}
+                      className="text-[11px] text-rose-400 hover:underline cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="text-2xl font-bold text-white font-mono tabular-nums">
+                  {data?.totals.totalRegisteredUsers ?? 0}
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Full name · Email records
+                </p>
+              </div>
+
+              <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-5 space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-slate-400 font-medium">Total Tool Usages</span>
+                  {(data?.totals.totalToolUses ?? 0) > 0 && (
+                    <button
+                      onClick={handleResetAllTools}
+                      className="text-[11px] text-rose-400 hover:underline cursor-pointer"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+                <div className="text-2xl font-bold text-white font-mono tabular-nums">
+                  {data?.totals.totalToolUses ?? 0}
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Tool opens · Completed jobs
+                </p>
+              </div>
+
+              <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-5 space-y-1">
+                <span className="text-xs text-slate-400 font-medium block">Completed Jobs</span>
+                <div className="text-2xl font-bold text-emerald-400 font-mono tabular-nums">
+                  {data?.totals.totalCompletedToolJobs ?? 0}
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Processed media exports
+                </p>
+              </div>
+
+              <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-5 space-y-1">
+                <span className="text-xs text-slate-400 font-medium block">Top Used Tool</span>
+                <div className="text-sm font-bold text-cyan-400 truncate pt-1">
+                  {data?.totals.mostPopularTool || 'No tool usage yet'}
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Highest platform share
+                </p>
+              </div>
+            </div>
+
+            {/* VIEW 1: OVERVIEW, UPLOAD QUOTAS, PASSWORD SETTINGS & TOOL USAGE ANALYSIS */}
+            {activeTab === 'overview' && (
+              <div className="space-y-6">
+                {/* Platform Upload Quotas (Free Starter Max Video Upload up to 1000 MB) */}
+                {renderUploadQuotasCard()}
+
+                {/* Change Admin Dashboard Password Setting */}
+                {renderAdminPasswordSettingsCard()}
+
+                {/* Per-Tool Usage Analysis Table */}
+                <div className="bg-[#0F172A] border border-slate-800 rounded-xl overflow-hidden">
+                  <div className="p-5 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div>
+                      <h2 className="text-base font-bold text-white">
+                        Usage Analysis of Each Tool
+                      </h2>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Track opens, completed jobs, unique users, and reset individual tool metrics at any time.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {/* Segmented Category Filter */}
+                      <div className="flex flex-wrap items-center gap-1 p-1 bg-[#080B16] border border-slate-800 rounded-lg">
+                        {categories.map((cat) => (
+                          <button
+                            key={cat}
+                            onClick={() => setSelectedCategory(cat)}
+                            className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                              selectedCategory === cat
+                                ? 'bg-cyan-500 text-slate-950 font-semibold'
+                                : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {cat}
+                          </button>
+                        ))}
+                      </div>
+
+                      <button
+                        onClick={handleResetAllTools}
+                        className="px-3 py-1.5 rounded-lg bg-[#080B16] hover:bg-rose-950/50 text-rose-300 border border-slate-800 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        Reset All Tools
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#080B16] text-slate-400 font-semibold border-b border-slate-800">
+                        <tr>
+                          <th className="py-3 px-4">Tool Name</th>
+                          <th className="py-3 px-4">Category</th>
+                          <th className="py-3 px-4 text-right">Opens</th>
+                          <th className="py-3 px-4 text-right">Completed</th>
+                          <th className="py-3 px-4 text-right">Total Uses</th>
+                          <th className="py-3 px-4 text-right">Unique Users</th>
+                          <th className="py-3 px-4 min-w-[170px]">Usage Share</th>
+                          <th className="py-3 px-4">Last Used</th>
+                          <th className="py-3 px-4 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/80">
+                        {filteredTools.map((tool) => (
+                          <tr key={tool.toolId} className="hover:bg-slate-800/30 transition-colors">
+                            <td className="py-3 px-4 font-semibold text-white whitespace-nowrap">
+                              {tool.toolName}
+                            </td>
+                            <td className="py-3 px-4 text-slate-400 whitespace-nowrap">
+                              {tool.category}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-300">
+                              {tool.openedCount}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-400 font-semibold">
+                              {tool.completedCount}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums text-white font-bold">
+                              {tool.totalUses}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums text-cyan-400">
+                              {tool.uniqueUsersCount}
+                            </td>
+                            <td className="py-3 px-4">
+                              <div className="flex items-center gap-2.5">
+                                <div className="w-24 h-1.5 rounded-full bg-[#080B16] overflow-hidden border border-slate-800 shrink-0">
+                                  <div
+                                    className="h-full bg-cyan-400 transition-all duration-300"
+                                    style={{
+                                      width: `${
+                                        tool.totalUses === 0
+                                          ? 0
+                                          : Math.max(4, Math.min(100, tool.percentageShare))
+                                      }%`,
+                                    }}
+                                  />
+                                </div>
+                                <span className="font-mono tabular-nums text-[11px] text-slate-300">
+                                  {tool.percentageShare}%
+                                </span>
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 text-slate-400 font-mono tabular-nums text-[11px] whitespace-nowrap">
+                              {formatDateTime(tool.lastUsedAt)}
+                            </td>
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              <button
+                                onClick={() => handleResetSingleTool(tool.toolId, tool.toolName)}
+                                className="px-2.5 py-1 rounded bg-[#080B16] hover:bg-rose-950/60 text-slate-300 hover:text-rose-300 border border-slate-800 text-[11px] font-medium transition-colors cursor-pointer"
+                              >
+                                Reset
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Split Grid: Registered Users Preview & Recent Activity Preview */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  {/* Registered Users Quick List */}
+                  <div className="bg-[#0F172A] border border-slate-800 rounded-xl overflow-hidden">
+                    <div className="p-5 border-b border-slate-800 flex items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-white">Latest Registered Users</h3>
+                        <p className="text-xs text-slate-400">
+                          Full name and email synced on registration
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {(data?.registeredUsers || []).length > 0 && (
+                          <button
+                            onClick={handleDeleteAllUsers}
+                            className="px-2.5 py-1 rounded bg-[#080B16] hover:bg-rose-950/50 text-rose-300 border border-slate-800 text-[11px] font-medium cursor-pointer"
+                          >
+                            Delete All
+                          </button>
+                        )}
+                        <button
+                          onClick={() => setActiveTab('users')}
+                          className="px-2.5 py-1 rounded bg-[#080B16] hover:bg-slate-800 text-cyan-400 border border-slate-800 text-[11px] font-medium cursor-pointer"
+                        >
+                          Manage All
+                        </button>
+                      </div>
+                    </div>
+
+                    {(data?.registeredUsers || []).length === 0 ? (
+                      <div className="p-8 text-center space-y-2">
+                        <p className="text-xs text-slate-400">No registered users yet.</p>
+                        <button
+                          onClick={() => setActiveTab('users')}
+                          className="text-xs text-cyan-400 hover:underline font-medium cursor-pointer"
+                        >
+                          Add First Registered User
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-800/80">
+                        {(data?.registeredUsers || []).slice(0, 6).map((u) => (
+                          <div
+                            key={u.id}
+                            className="px-5 py-3 flex items-center justify-between gap-3 hover:bg-slate-800/20"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-white truncate">
+                                {u.fullName}
+                              </div>
+                              <div className="text-[11px] text-slate-400 truncate font-mono">
+                                {u.email} · {u.toolsUsedCount} uses
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                onClick={() => handleResetSingleUser(u.email, u.fullName)}
+                                className="px-2 py-1 rounded bg-[#080B16] hover:bg-slate-800 text-slate-300 border border-slate-800 text-[11px] cursor-pointer"
+                              >
+                                Reset
+                              </button>
+                              <button
+                                onClick={() => handleDeleteSingleUser(u.email, u.fullName)}
+                                className="px-2 py-1 rounded bg-[#080B16] hover:bg-rose-950/60 text-rose-300 border border-slate-800 text-[11px] cursor-pointer"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Recent Tool Activity Quick List */}
+                  <div className="bg-[#0F172A] border border-slate-800 rounded-xl overflow-hidden">
+                    <div className="p-5 border-b border-slate-800 flex items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-white">Recent Tool Usage Activity</h3>
+                        <p className="text-xs text-slate-400">
+                          Individual tool opens and completed jobs
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {(data?.recentUsageEvents || []).length > 0 && (
+                          <button
+                            onClick={handleClearAllActivity}
+                            className="px-2.5 py-1 rounded bg-[#080B16] hover:bg-rose-950/50 text-rose-300 border border-slate-800 text-[11px] font-medium cursor-pointer"
+                          >
+                            Clear All
+                          </button>
+                        )}
+                        <button
+                          onClick={() => setActiveTab('activity')}
+                          className="px-2.5 py-1 rounded bg-[#080B16] hover:bg-slate-800 text-cyan-400 border border-slate-800 text-[11px] font-medium cursor-pointer"
+                        >
+                          View All
+                        </button>
+                      </div>
+                    </div>
+
+                    {(data?.recentUsageEvents || []).length === 0 ? (
+                      <div className="p-8 text-center">
+                        <p className="text-xs text-slate-400">
+                          No tool usage activity recorded yet.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-800/80">
+                        {(data?.recentUsageEvents || []).slice(0, 6).map((evt) => (
+                          <div
+                            key={evt.id}
+                            className="px-5 py-3 flex items-center justify-between gap-3 hover:bg-slate-800/20"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-white truncate">
+                                {evt.toolName}
+                              </div>
+                              <div className="text-[11px] text-slate-400 truncate">
+                                {evt.userName} ·{' '}
+                                <span
+                                  className={
+                                    evt.action === 'completed'
+                                      ? 'text-emerald-400 font-medium'
+                                      : 'text-cyan-400'
+                                  }
+                                >
+                                  {evt.action === 'completed' ? 'Completed' : 'Opened'}
+                                </span>{' '}
+                                · <span className="font-mono tabular-nums">{formatDateTime(evt.createdAt)}</span>
+                              </div>
+                            </div>
+                            <button
+                              onClick={() => handleDeleteSingleActivity(evt.id)}
+                              className="px-2 py-1 rounded bg-[#080B16] hover:bg-rose-950/60 text-rose-300 border border-slate-800 text-[11px] shrink-0 cursor-pointer"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* VIEW 2: REGISTERED USERS DIRECTORY */}
+            {activeTab === 'users' && (
+              <div className="space-y-6">
+                {/* Add Registered User Form */}
+                <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-5 space-y-4">
+                  <div>
+                    <h2 className="text-sm font-bold text-white">Add Registered User</h2>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Users are stored automatically when signing up on the website, or you can add a user record directly below.
+                    </p>
+                  </div>
+
+                  <form onSubmit={handleAddUser} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <input
+                      type="text"
+                      required
+                      value={newUserName}
+                      onChange={(e) => setNewUserName(e.target.value)}
+                      placeholder="Full Name (e.g. Jane Doe)"
+                      className="px-3.5 py-2.5 rounded-lg bg-[#080B16] border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400"
+                    />
+                    <input
+                      type="email"
+                      required
+                      value={newUserEmail}
+                      onChange={(e) => setNewUserEmail(e.target.value)}
+                      placeholder="Email Address (e.g. jane@example.com)"
+                      className="px-3.5 py-2.5 rounded-lg bg-[#080B16] border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isAddingUser}
+                      className="py-2.5 px-4 rounded-lg font-semibold text-xs text-slate-950 bg-cyan-500 hover:bg-cyan-400 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {isAddingUser ? 'Saving...' : 'Register User'}
+                    </button>
+                  </form>
+                </div>
+
+                {/* Registered Users Data Grid */}
+                <div className="bg-[#0F172A] border border-slate-800 rounded-xl overflow-hidden">
+                  <div className="p-5 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div>
+                      <h2 className="text-base font-bold text-white">
+                        Registered Users ({filteredUsers.length})
+                      </h2>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Full Name and Email records stored in the <code className="text-cyan-400 font-mono">registered_users</code> table.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={userSearch}
+                        onChange={(e) => setUserSearch(e.target.value)}
+                        placeholder="Filter by name or email..."
+                        className="px-3 py-1.5 rounded-lg bg-[#080B16] border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 min-w-[200px]"
+                      />
+                      <button
+                        onClick={handleExportUsersCsv}
+                        className="px-3 py-1.5 rounded-lg bg-[#080B16] hover:bg-slate-800 text-cyan-400 border border-slate-800 text-xs font-medium transition-colors cursor-pointer"
+                      >
+                        Export CSV
+                      </button>
+                      {(data?.registeredUsers || []).length > 0 && (
+                        <button
+                          onClick={handleDeleteAllUsers}
+                          className="px-3 py-1.5 rounded-lg bg-[#080B16] hover:bg-rose-950/60 text-rose-300 border border-slate-800 text-xs font-medium transition-colors cursor-pointer"
+                        >
+                          Delete All Users
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#080B16] text-slate-400 font-semibold border-b border-slate-800">
+                        <tr>
+                          <th className="py-3 px-4">Full Name</th>
+                          <th className="py-3 px-4">Email Address</th>
+                          <th className="py-3 px-4">Plan</th>
+                          <th className="py-3 px-4 text-right">Tools Used</th>
+                          <th className="py-3 px-4">Registered</th>
+                          <th className="py-3 px-4">Last Active</th>
+                          <th className="py-3 px-4 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/80">
+                        {filteredUsers.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="py-10 px-4 text-center text-slate-400">
+                              No registered users found.
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredUsers.map((u) => (
+                            <tr key={u.id} className="hover:bg-slate-800/30 transition-colors">
+                              <td className="py-3 px-4 font-semibold text-white whitespace-nowrap">
+                                {u.fullName}
+                              </td>
+                              <td className="py-3 px-4 font-mono text-cyan-400 whitespace-nowrap">
+                                {u.email}
+                              </td>
+                              <td className="py-3 px-4 text-slate-300 capitalize whitespace-nowrap">
+                                {u.plan}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-emerald-400">
+                                {u.toolsUsedCount}
+                              </td>
+                              <td className="py-3 px-4 text-slate-400 font-mono tabular-nums text-[11px] whitespace-nowrap">
+                                {formatDateTime(u.createdAt)}
+                              </td>
+                              <td className="py-3 px-4 text-slate-400 font-mono tabular-nums text-[11px] whitespace-nowrap">
+                                {formatDateTime(u.lastActiveAt)}
+                              </td>
+                              <td className="py-3 px-4 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    onClick={() => handleResetSingleUser(u.email, u.fullName)}
+                                    className="px-2.5 py-1 rounded bg-[#080B16] hover:bg-slate-800 text-slate-300 border border-slate-800 text-[11px] font-medium transition-colors cursor-pointer"
+                                  >
+                                    Reset Usage
+                                  </button>
+                                  <button
+                                    onClick={() => handleDeleteSingleUser(u.email, u.fullName)}
+                                    className="px-2.5 py-1 rounded bg-[#080B16] hover:bg-rose-950/60 text-rose-300 border border-slate-800 text-[11px] font-medium transition-colors cursor-pointer"
+                                  >
+                                    Delete
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* VIEW 3: USAGE ACTIVITY LOG */}
+            {activeTab === 'activity' && (
+              <div className="bg-[#0F172A] border border-slate-800 rounded-xl overflow-hidden">
+                <div className="p-5 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div>
+                    <h2 className="text-base font-bold text-white">
+                      Tool Usage Activity Log ({(data?.recentUsageEvents || []).length})
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Complete stream of tool opens and completed jobs. Delete individual log items or clear the entire history.
+                    </p>
+                  </div>
+
+                  {(data?.recentUsageEvents || []).length > 0 && (
+                    <button
+                      onClick={handleClearAllActivity}
+                      className="px-3.5 py-1.5 rounded-lg bg-[#080B16] hover:bg-rose-950/60 text-rose-300 border border-slate-800 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Clear All Activity
+                    </button>
+                  )}
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-[#080B16] text-slate-400 font-semibold border-b border-slate-800">
+                      <tr>
+                        <th className="py-3 px-4">Tool</th>
+                        <th className="py-3 px-4">Action</th>
+                        <th className="py-3 px-4">User Name</th>
+                        <th className="py-3 px-4">User Email</th>
+                        <th className="py-3 px-4">Details</th>
+                        <th className="py-3 px-4">Timestamp</th>
+                        <th className="py-3 px-4 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/80">
+                      {(data?.recentUsageEvents || []).length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="py-10 px-4 text-center text-slate-400">
+                            No tool usage events recorded yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        (data?.recentUsageEvents || []).map((evt) => (
+                          <tr key={evt.id} className="hover:bg-slate-800/30 transition-colors">
+                            <td className="py-3 px-4 font-semibold text-white whitespace-nowrap">
+                              {evt.toolName}
+                            </td>
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              <span
+                                className={
+                                  evt.action === 'completed'
+                                    ? 'text-emerald-400 font-semibold'
+                                    : 'text-cyan-400 font-medium'
+                                }
+                              >
+                                {evt.action === 'completed' ? 'Job Completed' : 'Tool Opened'}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-slate-200 whitespace-nowrap">
+                              {evt.userName}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-slate-400 whitespace-nowrap">
+                              {evt.userEmail}
+                            </td>
+                            <td className="py-3 px-4 text-slate-400 truncate max-w-xs">
+                              {evt.details || '—'}
+                            </td>
+                            <td className="py-3 px-4 text-slate-400 font-mono tabular-nums text-[11px] whitespace-nowrap">
+                              {formatDateTime(evt.createdAt)}
+                            </td>
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              <button
+                                onClick={() => handleDeleteSingleActivity(evt.id)}
+                                className="px-2.5 py-1 rounded bg-[#080B16] hover:bg-rose-950/60 text-rose-300 border border-slate-800 text-[11px] font-medium transition-colors cursor-pointer"
+                              >
+                                Delete
+                              </button>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* VIEW 4: DATABASE CONNECTION, COLLAPSIBLE SQL SCHEMA & QUOTAS */}
+            {activeTab === 'database' && (
+              <div className="space-y-6">
+                {/* Database Schema Connection & Hidden-by-Default SQL Viewer */}
+                <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-6 space-y-5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-5">
+                    <div className="space-y-1">
+                      <h2 className="text-base font-bold text-white">
+                        Supabase Database Schema & Website Connection
+                      </h2>
+                      <p className="text-xs text-slate-400">
+                        Click <strong>Connect Database Schema</strong> to bind the frontend, backend, database tables, and admin dashboard together so every registered user and tool action saves to the database and reflects here.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                      <button
+                        onClick={handleConnectDatabaseSchema}
+                        disabled={isConnectingSchema}
+                        className={`px-4 py-2 rounded-lg font-semibold text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                          isDatabaseConnected
+                            ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40'
+                            : 'bg-cyan-500 hover:bg-cyan-400 text-slate-950'
+                        }`}
+                      >
+                        {isConnectingSchema
+                          ? 'Connecting...'
+                          : isDatabaseConnected
+                          ? 'Connected'
+                          : 'Connect Database Schema'}
+                      </button>
+
+                      <button
+                        onClick={handleTestSupabase}
+                        disabled={isTestingSupabase}
+                        className="px-4 py-2 rounded-lg bg-[#080B16] hover:bg-slate-800 text-cyan-300 border border-cyan-500/40 font-semibold text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+                      >
+                        {isTestingSupabase ? 'Testing...' : 'Test Connection'}
+                      </button>
+
+                      <button
+                        onClick={() => setIsSchemaVisible((prev) => !prev)}
+                        className="px-4 py-2 rounded-lg bg-[#080B16] hover:bg-slate-800 text-slate-200 border border-slate-700 font-semibold text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        {isSchemaVisible ? 'Hide SQL Schema' : 'Open SQL Schema to Copy'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Connection Summary Row */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+                    <div className="p-4 rounded-lg bg-[#080B16] border border-slate-800 space-y-1">
+                      <span className="text-slate-400">01. Connection Status</span>
+                      <div className={data?.supabaseConnected ? 'font-semibold text-emerald-400' : 'font-semibold text-white'}>
+                        {data?.supabaseConnected
+                          ? `Supabase Active (${data.supabaseProjectHost})`
+                          : data?.supabaseStatus?.configured
+                          ? `Secrets Detected (${data.supabaseStatus.projectHost || 'Supabase'}) · Run SQL`
+                          : isDatabaseConnected
+                          ? 'Local Store Active (Run SQL / Add Secrets)'
+                          : 'Not Connected Yet'}
+                      </div>
+                    </div>
+
+                    <div className="p-4 rounded-lg bg-[#080B16] border border-slate-800 space-y-1">
+                      <span className="text-slate-400">02. Target Tables</span>
+                      <div className="font-mono text-cyan-400">
+                        registered_users · tool_usage_logs · ai_generations · platform_settings
+                      </div>
+                    </div>
+
+                    <div className="p-4 rounded-lg bg-[#080B16] border border-slate-800 space-y-1">
+                      <span className="text-slate-400">03. Secret Detection</span>
+                      <div className="font-mono text-[11px] text-slate-300 space-y-0.5">
+                        <div>
+                          URL: {data?.supabaseStatus?.hasUrl ? 'Set' : 'Missing'} · Service Role:{' '}
+                          {data?.supabaseStatus?.hasServiceRoleKey ? 'Set' : 'Missing'} · Anon:{' '}
+                          {data?.supabaseStatus?.hasAnonKey ? 'Set' : 'Missing'}
+                        </div>
+                        <div className="text-slate-400">
+                          YouTube Cookies: {data?.supabaseStatus?.youtubeCookiesConfigured ? 'Set' : 'Not set'}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {supabaseTestMessage && (
+                    <div className="p-3.5 rounded-lg bg-[#080B16] border border-cyan-500/30 text-xs text-slate-200">
+                      {supabaseTestMessage}
+                    </div>
+                  )}
+
+                  {/* Collapsible SQL Schema Box - Only visible when button is clicked */}
+                  {isSchemaVisible && (
+                    <div className="pt-2 space-y-3 animate-in fade-in duration-150">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-slate-300">
+                          Supabase SQL Editor Script (Non-Destructive)
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={handleCopySql}
+                            className="px-3.5 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs transition-colors cursor-pointer"
+                          >
+                            Copy SQL Schema
+                          </button>
+                          <button
+                            onClick={() => setIsSchemaVisible(false)}
+                            className="px-3 py-1.5 rounded-lg bg-[#080B16] hover:bg-slate-800 text-slate-400 hover:text-white border border-slate-800 text-xs cursor-pointer"
+                          >
+                            Close
+                          </button>
+                        </div>
+                      </div>
+
+                      <pre className="p-4 rounded-xl bg-[#080B16] border border-slate-800 text-[11px] font-mono text-cyan-300 overflow-x-auto leading-relaxed">
+                        {SUPABASE_SQL_SCHEMA}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+
+                {/* Platform Upload Quotas */}
+                {renderUploadQuotasCard()}
+
+                {/* Change Admin Dashboard Password Setting */}
+                {renderAdminPasswordSettingsCard()}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

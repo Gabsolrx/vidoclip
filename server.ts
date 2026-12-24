@@ -1,0 +1,2589 @@
+import 'dotenv/config';
+import express, { Request, Response, NextFunction } from 'express';
+import session from 'express-session';
+import path from 'path';
+import os from 'os';
+import fs from 'fs';
+import crypto from 'crypto';
+import { spawn } from 'child_process';
+import { getFfmpegPath, getFfprobePath } from './src/server/mediaBinaries';
+import { PersistentSupabaseSessionStore } from './src/server/sessionStore';
+import {
+  AI_MODEL_CATALOG,
+  checkHuggingFaceAvailability,
+  classifyProviderError,
+  editImageWithHuggingFace,
+  enhanceAiPrompt,
+  generateOpenSourceImage,
+  generateOpenSourceVideo,
+  getCloudflareCredentials,
+  removeOpenSourceImageBackground,
+  replaceImageBackgroundServer,
+} from './src/server/openSourceAi';
+import {
+  checkOutputAssetExists,
+  getActiveJobBuffer,
+  getAiGenerationById,
+  getCloudflareQuotaSummary,
+  getDailyAiUsageSummary,
+  hydrateAiHistoryFromSupabase,
+  incrementDailyAiUsage,
+  listRecentAiGenerations,
+  recordAiGeneration,
+  resolveOutputAssetBuffer,
+  saveOutputFileToDurableStorage,
+  setActiveJobBuffer,
+  syncAiGenerationsToSupabase,
+  updateAiGenerationStatus,
+} from './src/server/aiHistoryStore';
+import {
+  handleMediaAnalyze,
+  handleMediaDownload,
+  hasYouTubeCookiesConfigured,
+  SafeUrlCheck,
+  stopMediaDownloaderTimers,
+} from './src/server/mediaDownloader';
+import { createPollinationsRouter } from './src/server/routes/pollinations';
+import { isPollinationsConfigured } from './src/server/services/pollinations';
+import {
+  registerOrUpdateUser,
+  authenticateOrFetchUser,
+  getRegisteredUserByEmail,
+  updateAuthenticatedUserProfile,
+  deleteRegisteredUser,
+  resetUserUsageCount,
+  deleteAllRegisteredUsers,
+  resetToolUsageById,
+  resetAllToolUsage,
+  deleteUsageEventById,
+  clearAllUsageEvents,
+  resetAllAdminData,
+  recordToolUsageEvent,
+  getAdminDashboardData,
+  syncAllLocalUsersToSupabase,
+  syncPlatformSettingsToSupabase,
+  hydrateFromSupabase,
+  getSupabaseStatusSummary,
+  testSupabaseConnection,
+  connectDatabaseSchemaWithWebsite,
+  getPlatformLimits,
+  updatePlatformLimits,
+  verifyAdminPasscode,
+  updateAdminPasscode,
+  isCustomAdminPasscodeSet,
+  needsAdminSetup,
+  setupInitialAdminPasscode,
+} from './src/server/supabaseStore';
+
+// App Configuration & Environment Limits
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const PORT = Number(process.env.PORT || 3000);
+const HOST = '0.0.0.0';
+const CONFIG = {
+  freeMaxVideoUploadMB: Number(process.env.FREE_MAX_VIDEO_UPLOAD_MB || 300),
+  premiumMaxVideoUploadMB: Number(process.env.PREMIUM_MAX_VIDEO_UPLOAD_MB || 2048),
+  freeMaxImageUploadMB: Number(process.env.FREE_MAX_IMAGE_UPLOAD_MB || 30),
+  rateLimitRequestsPerMin: Number(process.env.RATE_LIMIT_PER_MIN || 60),
+  appStartTime: Date.now(),
+};
+
+// In-Memory Analytics & Job Store for Admin Dashboard
+interface ServerJobRecord {
+  id: string;
+  type: 'video-compress' | 'image-compress' | 'video-download' | 'convert' | 'ai-video' | 'social-resize';
+  name: string;
+  status: 'queued' | 'processing' | 'completed' | 'failed';
+  inputSize: number;
+  outputSize?: number;
+  createdAt: number;
+}
+
+const serverStats = {
+  totalJobsProcessed: 0,
+  totalBytesSaved: 0,
+  activeQueueCount: 0,
+  recentJobs: [] as ServerJobRecord[],
+};
+
+interface ProbeInfo {
+  durationSec: number;
+  width: number;
+  height: number;
+  hasAudio: boolean;
+  bitRateBps: number;
+}
+
+function runFfprobe(filePath: string): Promise<ProbeInfo> {
+  return new Promise((resolve) => {
+    const proc = spawn(
+      getFfprobePath(),
+      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+      { shell: false }
+    );
+    let stdout = '';
+    const timer = setTimeout(() => {
+      proc.kill('SIGKILL');
+      resolve({ durationSec: 10, width: 1280, height: 720, hasAudio: true, bitRateBps: 0 });
+    }, 15000);
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      if (stdout.length < 512 * 1024) stdout += chunk.toString();
+    });
+    proc.on('error', () => {
+      clearTimeout(timer);
+      resolve({ durationSec: 10, width: 1280, height: 720, hasAudio: true, bitRateBps: 0 });
+    });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 || !stdout.trim()) {
+        return resolve({ durationSec: 10, width: 1280, height: 720, hasAudio: true, bitRateBps: 0 });
+      }
+      try {
+        const parsed: any = JSON.parse(stdout);
+        const streams: any[] = Array.isArray(parsed.streams) ? parsed.streams : [];
+        const vStream = streams.find((s) => s.codec_type === 'video');
+        const aStream = streams.find((s) => s.codec_type === 'audio');
+        const dur =
+          Number(parsed.format?.duration) ||
+          Number(vStream?.duration) ||
+          10;
+        const br = Number(parsed.format?.bit_rate) || 0;
+        resolve({
+          durationSec: dur > 0 ? dur : 10,
+          width: Number(vStream?.width) || 1280,
+          height: Number(vStream?.height) || 720,
+          hasAudio: Boolean(aStream),
+          bitRateBps: br > 0 ? br : 0,
+        });
+      } catch {
+        resolve({ durationSec: 10, width: 1280, height: 720, hasAudio: true, bitRateBps: 0 });
+      }
+    });
+  });
+}
+
+// Helper: Run FFmpeg safely with spawn (shell: false) and timeout
+function runFfmpeg(args: string[], timeoutMs = 180000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(getFfmpegPath(), args, {
+      shell: false,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    proc.stderr.on('data', (chunk: Buffer) => {
+      if (stderr.length < 4096) {
+        stderr += chunk.toString();
+      }
+    });
+    const timer = setTimeout(() => {
+      proc.kill('SIGKILL');
+      reject(new Error('FFmpeg video processing timed out'));
+    }, timeoutMs);
+
+    proc.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`FFmpeg exited with code ${code}: ${stderr.slice(-400)}`));
+      }
+    });
+  });
+}
+
+// Helper: Ensure a temporary file path is strictly confined inside os.tmpdir()
+function createConfinedTempPath(prefix: string, ext: string): string {
+  const baseDir = path.resolve(os.tmpdir());
+  const safePrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeExt = ext.replace(/[^a-zA-Z0-9.]/g, '');
+  const unique = `${safePrefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}${safeExt}`;
+  const candidate = path.resolve(baseDir, unique);
+  if (!candidate.startsWith(baseDir + path.sep)) {
+    throw new Error('Invalid temporary file path');
+  }
+  return candidate;
+}
+
+// Helper: Safely remove temporary files
+async function removeTempFiles(paths: string[]) {
+  for (const p of paths) {
+    try {
+      if (p && fs.existsSync(p)) {
+        await fs.promises.unlink(p);
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
+function resolveSessionSigningKey(): string {
+  const configured = (process.env.SESSION_SECRET || '').trim();
+  if (configured) return configured;
+  if (IS_PRODUCTION) {
+    console.error(
+      '[Startup Error] Missing required environment variable SESSION_SECRET in production. Configure SESSION_SECRET in Render Environment Variables before starting.'
+    );
+    process.exit(1);
+  }
+  console.warn('[Config] SESSION_SECRET not set in development; using dev-only session key.');
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const SESSION_SIGNING_KEY = resolveSessionSigningKey();
+const SESSION_COOKIE_NAME = 'vidoclip.sid';
+const DEFAULT_USER_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SHORT_USER_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
+interface SessionPayload {
+  role: 'admin' | 'user';
+  sub: string;
+  exp: number;
+}
+
+function getActiveAdminFromSession(req: Request): SessionPayload | null {
+  const adminSess = req.session?.admin;
+  if (!adminSess?.authenticated) return null;
+  if (typeof adminSess.expiresAt !== 'number' || adminSess.expiresAt <= Date.now()) {
+    delete req.session.admin;
+    return null;
+  }
+  return { role: 'admin', sub: 'admin', exp: adminSess.expiresAt };
+}
+
+function getActiveUserFromSession(req: Request): SessionPayload | null {
+  const userSess = req.session?.user;
+  if (!userSess?.email) return null;
+  const registered = getRegisteredUserByEmail(userSess.email);
+  if (!registered) {
+    delete req.session.user;
+    return null;
+  }
+  const cookieExp = req.session?.cookie?.expires
+    ? new Date(req.session.cookie.expires).getTime()
+    : Date.now() + DEFAULT_USER_SESSION_TTL_MS;
+  if (cookieExp <= Date.now()) {
+    delete req.session.user;
+    return null;
+  }
+  return { role: 'user', sub: registered.email, exp: cookieExp };
+}
+
+function extractSessionToken(req: Request, preferredRole?: 'admin' | 'user'): SessionPayload | null {
+  if (preferredRole === 'admin') {
+    const adminSess = getActiveAdminFromSession(req);
+    if (adminSess) return adminSess;
+  } else if (preferredRole === 'user') {
+    const userSess = getActiveUserFromSession(req);
+    if (userSess) return userSess;
+  } else {
+    const userSess = getActiveUserFromSession(req);
+    if (userSess) return userSess;
+    const adminSess = getActiveAdminFromSession(req);
+    if (adminSess) return adminSess;
+  }
+
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const encoded = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  if (!encoded || !sig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SIGNING_KEY)
+    .update(encoded)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload;
+    if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) {
+      return null;
+    }
+    if (parsed.role !== 'admin' && parsed.role !== 'user') return null;
+    if (preferredRole && parsed.role !== preferredRole) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return req.secure || forwardedProto === 'https';
+}
+
+function hasCrossOriginFrontendConfigured(requestHost?: string): boolean {
+  const candidates = [
+    process.env.FRONTEND_URL || '',
+    process.env.ADDITIONAL_ALLOWED_ORIGINS || '',
+  ]
+    .join(',')
+    .split(',')
+    .map((v) => v.trim())
+    .filter(Boolean);
+  if (candidates.length === 0) return false;
+  if (!requestHost) return true;
+  const cleanReqHost = requestHost.toLowerCase();
+  return candidates.some((raw) => {
+    try {
+      return new URL(raw).host.toLowerCase() !== cleanReqHost;
+    } catch {
+      return false;
+    }
+  });
+}
+
+function resolveCookiePolicyForRequest(req: Request): {
+  httpOnly: boolean;
+  path: string;
+  domain: string | undefined;
+  sameSite: 'lax' | 'none' | 'strict';
+  secure: boolean;
+} {
+  const https = isHttpsRequest(req);
+  const envSameSite = (process.env.SESSION_COOKIE_SAMESITE || '').trim().toLowerCase();
+  const cookieDomain = (process.env.SESSION_COOKIE_DOMAIN || '').trim() || undefined;
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+  const originHeader = String(req.headers.origin || '').toLowerCase();
+  const requestHost = (req.get('host') || '').toLowerCase();
+  const originIsCrossHost = Boolean(originHeader && requestHost && !originHeader.includes(requestHost));
+  const isCrossOriginFrontend = hasCrossOriginFrontendConfigured(requestHost);
+
+  let sameSite: 'lax' | 'none' | 'strict' = 'lax';
+  if (envSameSite === 'strict' || envSameSite === 'lax' || envSameSite === 'none') {
+    sameSite = envSameSite === 'none' && !https ? 'lax' : envSameSite;
+  } else if (https && (isCrossOriginFrontend || originIsCrossHost || secFetchSite === 'cross-site' || secFetchDest === 'iframe')) {
+    sameSite = 'none';
+  }
+
+  return {
+    httpOnly: true,
+    path: '/',
+    domain: cookieDomain,
+    sameSite,
+    secure: sameSite === 'none' ? true : IS_PRODUCTION ? https : https,
+  };
+}
+
+function applySessionCookiePolicy(req: Request): void {
+  if (!req.session?.cookie) return;
+  const policy = resolveCookiePolicyForRequest(req);
+  req.session.cookie.httpOnly = policy.httpOnly;
+  req.session.cookie.path = policy.path;
+  if (policy.domain) req.session.cookie.domain = policy.domain;
+  req.session.cookie.sameSite = policy.sameSite;
+  req.session.cookie.secure = policy.secure;
+}
+
+function ensureSessionCsrfToken(req: Request): string {
+  if (!req.session.csrfToken) {
+    req.session.csrfToken = crypto.randomBytes(24).toString('hex');
+  }
+  return req.session.csrfToken;
+}
+
+function saveExpressSession(req: Request): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (!req.session) {
+      resolve();
+      return;
+    }
+    applySessionCookiePolicy(req);
+    req.session.save((err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+function regenerateAndSaveSession(
+  req: Request,
+  mutate: (nextSession: express.Request['session']) => void
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (!req.session) {
+      reject(new Error('Session middleware is unavailable.'));
+      return;
+    }
+    const existingUser = req.session.user;
+    const existingAdmin = req.session.admin;
+    req.session.regenerate((regenErr) => {
+      if (regenErr) {
+        reject(regenErr);
+        return;
+      }
+      if (existingUser) req.session.user = existingUser;
+      if (existingAdmin) req.session.admin = existingAdmin;
+      req.session.csrfToken = crypto.randomBytes(24).toString('hex');
+      mutate(req.session);
+      applySessionCookiePolicy(req);
+      req.session.save((saveErr) => {
+        if (saveErr) {
+          reject(saveErr);
+          return;
+        }
+        resolve(req.session.csrfToken || '');
+      });
+    });
+  });
+}
+
+function destroyExpressSession(req: Request, res: Response): Promise<void> {
+  return new Promise((resolve) => {
+    const policy = resolveCookiePolicyForRequest(req);
+    const clearOpts: express.CookieOptions = {
+      httpOnly: true,
+      path: policy.path,
+      sameSite: policy.sameSite,
+      secure: policy.secure,
+      ...(policy.domain ? { domain: policy.domain } : {}),
+    };
+    if (!req.session) {
+      res.clearCookie(SESSION_COOKIE_NAME, clearOpts);
+      resolve();
+      return;
+    }
+    req.session.destroy(() => {
+      res.clearCookie(SESSION_COOKIE_NAME, clearOpts);
+      resolve();
+    });
+  });
+}
+
+interface RequestWithSession extends Request {
+  verifiedSession?: SessionPayload;
+}
+
+function signOutputAccessToken(
+  jobId: string,
+  userId: string,
+  ttlMs = 6 * 60 * 60 * 1000
+): string {
+  const payload = { jobId, userId, exp: Date.now() + ttlMs };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyOutputAccessToken(
+  token: string,
+  expectedJobId: string
+): { jobId: string; userId: string } | null {
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const encoded = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  if (!encoded || !sig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SIGNING_KEY)
+    .update(encoded)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as {
+      jobId?: string;
+      userId?: string;
+      exp?: number;
+    };
+    if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) {
+      return null;
+    }
+    if (parsed.jobId !== expectedJobId || typeof parsed.userId !== 'string') {
+      return null;
+    }
+    return { jobId: parsed.jobId, userId: parsed.userId };
+  } catch {
+    return null;
+  }
+}
+
+function appendOutputAccessUrl(
+  outputUrl: string | undefined,
+  jobId: string,
+  userId: string
+): string | undefined {
+  if (!outputUrl || !outputUrl.startsWith('/api/ai/')) return outputUrl;
+  const cleanBase = outputUrl.split('?')[0];
+  const access = signOutputAccessToken(jobId, userId);
+  return `${cleanBase}?access=${encodeURIComponent(access)}`;
+}
+
+function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
+  const sessionCtx = extractSessionToken(req, 'admin');
+  if (!sessionCtx || sessionCtx.role !== 'admin') {
+    res.status(401).json({ error: 'Administrator authentication required.' });
+    return;
+  }
+  (req as RequestWithSession).verifiedSession = sessionCtx;
+  next();
+}
+
+function requireUserOrAdminAuth(req: Request, res: Response, next: NextFunction): void {
+  const sessionCtx = extractSessionToken(req);
+  if (!sessionCtx) {
+    res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
+    return;
+  }
+  if (sessionCtx.role === 'user' && !getRegisteredUserByEmail(sessionCtx.sub)) {
+    res.status(401).json({ error: 'Session is no longer active. Please sign in again.' });
+    return;
+  }
+  (req as RequestWithSession).verifiedSession = sessionCtx;
+  next();
+}
+
+function getAllowedVideoUploadMB(session?: SessionPayload): number {
+  const limits = getPlatformLimits();
+  if (session?.role === 'admin') {
+    return limits.premiumMaxVideoUploadMB || CONFIG.premiumMaxVideoUploadMB;
+  }
+  if (session?.role === 'user') {
+    const user = getRegisteredUserByEmail(session.sub);
+    if (user?.plan === 'pro') {
+      return limits.premiumMaxVideoUploadMB || CONFIG.premiumMaxVideoUploadMB;
+    }
+  }
+  return limits.freeMaxVideoUploadMB || CONFIG.freeMaxVideoUploadMB;
+}
+
+function enforceVideoUploadLimitHeader(req: Request, res: Response, next: NextFunction): void {
+  const maxMB = getAllowedVideoUploadMB((req as RequestWithSession).verifiedSession);
+  const maxBytes = maxMB * 1024 * 1024;
+  const rawLength = Number(req.headers['content-length'] || 0);
+  if (Number.isFinite(rawLength) && rawLength > maxBytes) {
+    res.status(413).json({
+      error: `Uploaded video exceeds the maximum allowed limit of ${maxMB} MB for your current plan.`,
+    });
+    return;
+  }
+  next();
+}
+
+function createRateLimiter(getMaxRequests: () => number, windowMs: number, errorMessage: string) {
+  const buckets = new Map<string, number[]>();
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const ip =
+      (typeof req.headers['x-forwarded-for'] === 'string'
+        ? req.headers['x-forwarded-for'].split(',')[0].trim()
+        : '') ||
+      req.ip ||
+      'unknown';
+    const now = Date.now();
+    const maxRequests = Math.max(1, getMaxRequests());
+    const recent = (buckets.get(ip) || []).filter((ts) => now - ts < windowMs);
+    if (recent.length >= maxRequests) {
+      res.setHeader('Retry-After', String(Math.ceil(windowMs / 1000)));
+      res.status(429).json({ error: errorMessage });
+      return;
+    }
+    recent.push(now);
+    buckets.set(ip, recent);
+    if (buckets.size > 2000) {
+      for (const [k, list] of buckets.entries()) {
+        if (list.every((ts) => now - ts >= windowMs)) {
+          buckets.delete(k);
+        }
+      }
+    }
+    next();
+  };
+}
+
+function buildAllowedCorsOrigins(): Set<string> {
+  const origins = new Set<string>([
+    'http://localhost:5173',
+    'http://localhost:3000',
+    'http://127.0.0.1:5173',
+    'http://127.0.0.1:3000',
+  ]);
+  const rawList = [
+    process.env.FRONTEND_URL || '',
+    process.env.ADDITIONAL_ALLOWED_ORIGINS || '',
+    process.env.RENDER_EXTERNAL_URL || '',
+  ]
+    .join(',')
+    .split(',')
+    .map((item) => item.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  for (const candidate of rawList) {
+    try {
+      const parsed = new URL(candidate);
+      origins.add(`${parsed.protocol}//${parsed.host}`);
+    } catch {
+      if (candidate.startsWith('http://') || candidate.startsWith('https://')) {
+        origins.add(candidate);
+      }
+    }
+  }
+  return origins;
+}
+
+function logStartupEnvironmentReadiness(
+  sbHydrated: boolean,
+  aiHydrated: boolean,
+  sessionStoreMode: string
+) {
+  const sbSummary = getSupabaseStatusSummary();
+  const missingImportant: string[] = [];
+  if (!sbSummary.configured) missingImportant.push('SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY');
+  if (!process.env.FRONTEND_URL?.trim() && IS_PRODUCTION) missingImportant.push('FRONTEND_URL');
+  if (!process.env.ADMIN_PASSCODE?.trim()) missingImportant.push('ADMIN_PASSCODE');
+
+  if (missingImportant.length > 0) {
+    console.warn(`[Config] Optional or deployment env vars not set: ${missingImportant.join(', ')}`);
+  }
+
+  console.log(
+    `[Config] mode=${IS_PRODUCTION ? 'production' : 'development'}, sessionStore=${sessionStoreMode}, supabase=${sbSummary.configured}, serviceRole=${sbSummary.hasServiceRoleKey}, hydrated=${sbHydrated}, aiHistoryHydrated=${aiHydrated}, youtubeCookies=${hasYouTubeCookiesConfigured()}, pollinations=${isPollinationsConfigured()}, corsOrigins=${buildAllowedCorsOrigins().size}`
+  );
+}
+
+async function startServer() {
+  const [sbHydrated, aiHydrated] = await Promise.all([
+    hydrateFromSupabase(),
+    hydrateAiHistoryFromSupabase(),
+  ]);
+  const persistedLimits = getPlatformLimits();
+  CONFIG.freeMaxVideoUploadMB = persistedLimits.freeMaxVideoUploadMB || CONFIG.freeMaxVideoUploadMB;
+  CONFIG.premiumMaxVideoUploadMB =
+    persistedLimits.premiumMaxVideoUploadMB || CONFIG.premiumMaxVideoUploadMB;
+
+  const sessionStore = new PersistentSupabaseSessionStore();
+  logStartupEnvironmentReadiness(sbHydrated, aiHydrated, sessionStore.getModeLabel());
+
+  const allowedCorsOrigins = buildAllowedCorsOrigins();
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
+  // ============================================================================
+  // 0. UPTIMEROBOT & RENDER HEALTH ENDPOINTS (NO AUTH, NO CACHE, NO RATE LIMIT)
+  // ============================================================================
+  const sendHealthHeaders = (res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+  };
+
+  app.head('/health', (_req: Request, res: Response) => {
+    sendHealthHeaders(res);
+    res.status(200).end();
+  });
+
+  app.get('/health', (_req: Request, res: Response) => {
+    sendHealthHeaders(res);
+    res.status(200).json({
+      status: 'ok',
+      service: 'vidoclip-backend',
+      uptimeSeconds: Math.floor((Date.now() - CONFIG.appStartTime) / 1000),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.head('/api/health', (_req: Request, res: Response) => {
+    sendHealthHeaders(res);
+    res.status(200).end();
+  });
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    sendHealthHeaders(res);
+    res.status(200).json({
+      status: 'healthy',
+      service: 'vidoclip-api',
+      uptimeSeconds: Math.floor((Date.now() - CONFIG.appStartTime) / 1000),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // ============================================================================
+  // 0B. STRICT CORS ALLOWLIST MIDDLEWARE (VERCEL FRONTEND + LOCAL DEV)
+  // ============================================================================
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const originHeader = req.headers.origin;
+    if (!originHeader) {
+      next();
+      return;
+    }
+
+    const cleanOrigin = originHeader.trim().replace(/\/+$/, '');
+    let isSameHostOrigin = false;
+    try {
+      const originHost = new URL(cleanOrigin).host.toLowerCase();
+      const requestHost = (req.get('host') || '').toLowerCase();
+      isSameHostOrigin = Boolean(originHost && requestHost && originHost === requestHost);
+    } catch {
+      isSameHostOrigin = false;
+    }
+
+    const isAllowed = isSameHostOrigin || allowedCorsOrigins.has(cleanOrigin);
+    if (!isAllowed) {
+      if (req.path.startsWith('/api/') || req.method === 'OPTIONS') {
+        res.status(403).json({
+          error: 'Origin not allowed by Vidoclip CORS policy. Configure FRONTEND_URL on the backend.',
+        });
+        return;
+      }
+      next();
+      return;
+    }
+
+    res.setHeader('Access-Control-Allow-Origin', cleanOrigin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type,Authorization,X-Requested-With,X-CSRF-Token'
+    );
+    res.setHeader('Access-Control-Max-Age', '86400');
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+
+    next();
+  });
+
+  // ============================================================================
+  // 0C. PERSISTENT HTTP-ONLY EXPRESS SESSION & CSRF PROTECTION
+  // ============================================================================
+  const sessionMiddleware = session({
+    name: SESSION_COOKIE_NAME,
+    secret: SESSION_SIGNING_KEY,
+    store: sessionStore,
+    resave: false,
+    saveUninitialized: false,
+    rolling: true,
+    proxy: true,
+    cookie: {
+      httpOnly: true,
+      path: '/',
+      domain: (process.env.SESSION_COOKIE_DOMAIN || '').trim() || undefined,
+      sameSite: 'lax',
+      secure: IS_PRODUCTION ? 'auto' : false,
+      maxAge: DEFAULT_USER_SESSION_TTL_MS,
+    },
+  });
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/health' || req.path === '/api/health') {
+      next();
+      return;
+    }
+    sessionMiddleware(req, res, (err) => {
+      if (err) {
+        next(err);
+        return;
+      }
+      applySessionCookiePolicy(req);
+      next();
+    });
+  });
+
+  // CSRF defense for cookie-authenticated API mutations
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+      next();
+      return;
+    }
+
+    const originHeader = String(req.headers.origin || '').trim().replace(/\/+$/, '');
+    const refererHeader = String(req.headers.referer || '').trim();
+    const requestHost = (req.get('host') || '').toLowerCase();
+
+    if (!originHeader && refererHeader) {
+      try {
+        const refUrl = new URL(refererHeader);
+        const refOrigin = `${refUrl.protocol}//${refUrl.host}`;
+        const sameHostRef = Boolean(requestHost && refUrl.host.toLowerCase() === requestHost);
+        if (!sameHostRef && !allowedCorsOrigins.has(refOrigin)) {
+          res.status(403).json({ error: 'Cross-site request blocked by CSRF policy.' });
+          return;
+        }
+      } catch {
+        res.status(403).json({ error: 'Invalid request referer.' });
+        return;
+      }
+    }
+
+    const hasCustomRequestedHeader = Boolean(req.headers['x-requested-with'] || req.headers['x-csrf-token']);
+    if (!hasCustomRequestedHeader) {
+      res.status(403).json({ error: 'Missing required CSRF verification header.' });
+      return;
+    }
+
+    const hasAuthenticatedCookieSession = Boolean(req.session?.user || req.session?.admin);
+    const sessionCsrf = req.session?.csrfToken;
+    const isAuthEntryRoute =
+      req.path === '/users/signin' ||
+      req.path === '/users/register' ||
+      req.path === '/admin/login' ||
+      req.path === '/admin/setup';
+
+    if (hasAuthenticatedCookieSession && sessionCsrf && !isAuthEntryRoute) {
+      const providedCsrf = String(req.headers['x-csrf-token'] || '');
+      const a = Buffer.from(providedCsrf, 'utf8');
+      const b = Buffer.from(sessionCsrf, 'utf8');
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        res.status(403).json({ error: 'Invalid or expired CSRF token. Please refresh the page.' });
+        return;
+      }
+    }
+
+    next();
+  });
+
+  app.use(express.json({ limit: '80mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '80mb' }));
+
+  const authRateLimiter = createRateLimiter(
+    () => 20,
+    60_000,
+    'Too many authentication attempts. Please wait one minute and try again.'
+  );
+  const aiMediaRateLimiter = createRateLimiter(
+    () => CONFIG.rateLimitRequestsPerMin,
+    60_000,
+    'Rate limit exceeded. Please wait a few seconds before submitting more requests.'
+  );
+
+  // ============================================================================
+  // 1. SESSION AUTHENTICATION, SUPABASE USER REGISTRATION & ADMIN API
+  // ============================================================================
+
+  app.get('/api/auth/me', async (req: Request, res: Response) => {
+    const activeUserCtx = getActiveUserFromSession(req);
+    const activeAdminCtx = getActiveAdminFromSession(req);
+    const activeUser = activeUserCtx ? getRegisteredUserByEmail(activeUserCtx.sub) : null;
+
+    if (!activeUser && !activeAdminCtx) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        authenticated: false,
+        user: null,
+        admin: { authenticated: false },
+      });
+      return;
+    }
+
+    const csrfToken = ensureSessionCsrfToken(req);
+    try {
+      await saveExpressSession(req);
+    } catch {
+      // Non-fatal if session store write fails transiently
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      authenticated: Boolean(activeUser || activeAdminCtx),
+      user: activeUser || null,
+      admin: { authenticated: Boolean(activeAdminCtx) },
+      csrfToken,
+    });
+  });
+
+  const handleUserLogout = async (req: Request, res: Response) => {
+    await destroyExpressSession(req, res);
+    res.json({ success: true, authenticated: false });
+  };
+
+  app.post('/api/auth/logout', handleUserLogout);
+  app.post('/api/users/logout', handleUserLogout);
+
+  app.get('/api/platform/config', async (_req: Request, res: Response) => {
+    try {
+      const adminData = await getAdminDashboardData();
+      const sbSummary = getSupabaseStatusSummary();
+      res.json({
+        limits: {
+          ...CONFIG,
+          ...adminData.limits,
+        },
+        isDatabaseConnected: adminData.isDatabaseConnected,
+        supabaseConfigured: sbSummary.configured,
+        supabaseConnected: adminData.supabaseConnected,
+        supabaseServiceRoleConfigured: sbSummary.hasServiceRoleKey,
+        supabaseAnonConfigured: sbSummary.hasAnonKey,
+        youtubeCookiesConfigured: hasYouTubeCookiesConfigured(),
+        pollinationsConfigured: isPollinationsConfigured(),
+        isCustomAdminPasscode: isCustomAdminPasscodeSet(),
+        needsAdminSetup: needsAdminSetup(),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load platform config' });
+    }
+  });
+
+  app.post('/api/admin/setup', authRateLimiter, async (req: Request, res: Response) => {
+    try {
+      if (!needsAdminSetup()) {
+        res.status(409).json({
+          success: false,
+          error: 'Administrator password has already been configured. Please sign in.',
+        });
+        return;
+      }
+      const { passcode } = req.body || {};
+      const result = setupInitialAdminPasscode(typeof passcode === 'string' ? passcode : '');
+      if (!result.success) {
+        res.status(400).json({
+          success: false,
+          error: result.message,
+        });
+        return;
+      }
+      await syncPlatformSettingsToSupabase();
+      const csrfToken = await regenerateAndSaveSession(req, (nextSess) => {
+        nextSess.admin = {
+          authenticated: true,
+          sub: 'admin',
+          authenticatedAt: Date.now(),
+          expiresAt: Date.now() + ADMIN_SESSION_TTL_MS,
+        };
+      });
+      res.json({
+        success: true,
+        authenticated: true,
+        csrfToken,
+        isCustomAdminPasscode: true,
+        needsAdminSetup: false,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to set up admin password' });
+    }
+  });
+
+  app.post('/api/admin/login', authRateLimiter, async (req: Request, res: Response) => {
+    try {
+      if (needsAdminSetup()) {
+        res.status(403).json({
+          authenticated: false,
+          needsAdminSetup: true,
+          error: 'Administrator password has not been configured yet. Complete initial setup first.',
+        });
+        return;
+      }
+      const { passcode } = req.body || {};
+      const valid = verifyAdminPasscode(typeof passcode === 'string' ? passcode : '');
+      if (!valid) {
+        res.status(401).json({
+          authenticated: false,
+          error: 'Invalid administrator password.',
+        });
+        return;
+      }
+      const csrfToken = await regenerateAndSaveSession(req, (nextSess) => {
+        nextSess.admin = {
+          authenticated: true,
+          sub: 'admin',
+          authenticatedAt: Date.now(),
+          expiresAt: Date.now() + ADMIN_SESSION_TTL_MS,
+        };
+      });
+      res.json({
+        authenticated: true,
+        csrfToken,
+        isCustomAdminPasscode: isCustomAdminPasscodeSet(),
+        needsAdminSetup: false,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to verify admin password' });
+    }
+  });
+
+  app.post('/api/admin/logout', async (req: Request, res: Response) => {
+    if (req.session) {
+      delete req.session.admin;
+      if (!req.session.user) {
+        await destroyExpressSession(req, res);
+      } else {
+        await saveExpressSession(req);
+      }
+    }
+    res.json({ success: true, authenticated: false });
+  });
+
+  app.post('/api/admin/password', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const { currentPasscode, newPasscode } = req.body || {};
+      const result = updateAdminPasscode({
+        currentPasscode: typeof currentPasscode === 'string' ? currentPasscode : undefined,
+        newPasscode: typeof newPasscode === 'string' ? newPasscode : '',
+      });
+      if (!result.success) {
+        res.status(400).json({
+          success: false,
+          error: result.message,
+        });
+        return;
+      }
+      const syncedToSupabase = await syncPlatformSettingsToSupabase();
+      const csrfToken = await regenerateAndSaveSession(req, (nextSess) => {
+        nextSess.admin = {
+          authenticated: true,
+          sub: 'admin',
+          authenticatedAt: Date.now(),
+          expiresAt: Date.now() + ADMIN_SESSION_TTL_MS,
+        };
+      });
+      res.json({
+        success: true,
+        message: result.message,
+        csrfToken,
+        syncedToSupabase,
+        isCustomAdminPasscode: result.isCustomPasscode,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update admin password' });
+    }
+  });
+
+  app.get('/api/admin/stats', requireAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      const adminData = await getAdminDashboardData();
+      res.json({
+        ...adminData,
+        limits: {
+          ...CONFIG,
+          ...adminData.limits,
+        },
+        metrics: {
+          totalJobs: serverStats.totalJobsProcessed,
+          completedJobs: serverStats.totalJobsProcessed,
+          failedJobs: 0,
+          activeJobs: serverStats.activeQueueCount,
+          totalBytesProcessed: serverStats.totalBytesSaved,
+        },
+        recentJobs: serverStats.recentJobs.slice(0, 15),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load admin stats' });
+    }
+  });
+
+  app.get('/api/admin/dashboard', requireAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      const adminData = await getAdminDashboardData();
+      const sbSummary = getSupabaseStatusSummary();
+      res.json({
+        ...adminData,
+        supabaseStatus: {
+          ...sbSummary,
+          youtubeCookiesConfigured: hasYouTubeCookiesConfigured(),
+        },
+        limits: {
+          ...CONFIG,
+          ...adminData.limits,
+        },
+        recentJobs: serverStats.recentJobs.slice(0, 15),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load admin dashboard' });
+    }
+  });
+
+  app.post('/api/admin/limits', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const { freeMaxVideoUploadMB, premiumMaxVideoUploadMB } = req.body || {};
+      const updated = updatePlatformLimits({
+        freeMaxVideoUploadMB: Number(freeMaxVideoUploadMB),
+        premiumMaxVideoUploadMB: Number(premiumMaxVideoUploadMB),
+      });
+      CONFIG.freeMaxVideoUploadMB = updated.freeMaxVideoUploadMB;
+      CONFIG.premiumMaxVideoUploadMB = updated.premiumMaxVideoUploadMB;
+      await syncPlatformSettingsToSupabase();
+      res.json({
+        success: true,
+        limits: {
+          ...CONFIG,
+          ...updated,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update limits' });
+    }
+  });
+
+  app.post('/api/users/register', authRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const { fullName, email, plan, password } = req.body || {};
+      if (!email || typeof email !== 'string' || !email.trim()) {
+        res.status(400).json({ error: 'A valid email address is required.' });
+        return;
+      }
+      const callerSession = extractSessionToken(req, 'admin');
+      const isAdminCaller = callerSession?.role === 'admin';
+      const result = await registerOrUpdateUser({
+        fullName: typeof fullName === 'string' ? fullName : '',
+        email,
+        plan: isAdminCaller && plan === 'pro' ? 'pro' : 'free',
+        password: typeof password === 'string' ? password : undefined,
+        adminBypass: isAdminCaller,
+      });
+      let csrfToken: string | undefined;
+      if (result.verifiedForSession && !isAdminCaller) {
+        csrfToken = await regenerateAndSaveSession(req, (nextSess) => {
+          nextSess.cookie.maxAge = DEFAULT_USER_SESSION_TTL_MS;
+          nextSess.user = {
+            email: result.user.email,
+            fullName: result.user.fullName,
+            plan: result.user.plan,
+            authenticatedAt: Date.now(),
+          };
+        });
+      }
+      res.json({
+        success: true,
+        user: result.user,
+        ...(csrfToken ? { csrfToken } : {}),
+        syncedToSupabase: result.syncedToSupabase,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to register user';
+      const status = msg.includes('already exists') ? 409 : 400;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post('/api/users/signin', authRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const { email, password, fallbackName, rememberMe = true } = req.body || {};
+      if (!email || typeof email !== 'string' || !email.trim()) {
+        res.status(400).json({ error: 'A valid email address is required.' });
+        return;
+      }
+      if (!password || typeof password !== 'string') {
+        res.status(400).json({ error: 'Password is required to sign in.' });
+        return;
+      }
+      const result = await authenticateOrFetchUser({
+        email,
+        password,
+        fallbackName: typeof fallbackName === 'string' ? fallbackName : undefined,
+      });
+      const ttlMs = rememberMe === false ? SHORT_USER_SESSION_TTL_MS : DEFAULT_USER_SESSION_TTL_MS;
+      const csrfToken = await regenerateAndSaveSession(req, (nextSess) => {
+        nextSess.cookie.maxAge = ttlMs;
+        nextSess.user = {
+          email: result.user.email,
+          fullName: result.user.fullName,
+          plan: result.user.plan,
+          authenticatedAt: Date.now(),
+        };
+      });
+      res.json({
+        success: true,
+        user: result.user,
+        csrfToken,
+        syncedToSupabase: result.syncedToSupabase,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to sign in user';
+      res.status(401).json({ error: msg });
+    }
+  });
+
+  app.get('/api/users/me', requireUserOrAdminAuth, async (req: Request, res: Response) => {
+    const sessionCtx = (req as RequestWithSession).verifiedSession!;
+    const csrfToken = req.session ? ensureSessionCsrfToken(req) : undefined;
+    if (req.session && (req.session.user || req.session.admin)) {
+      try {
+        await saveExpressSession(req);
+      } catch {
+        // Ignore transient save error
+      }
+    }
+    if (sessionCtx.role === 'admin') {
+      res.json({ authenticated: true, role: 'admin', ...(csrfToken ? { csrfToken } : {}) });
+      return;
+    }
+    const user = getRegisteredUserByEmail(sessionCtx.sub);
+    if (!user) {
+      res.status(401).json({ error: 'User account not found.' });
+      return;
+    }
+    res.json({ authenticated: true, role: 'user', user, ...(csrfToken ? { csrfToken } : {}) });
+  });
+
+  app.put('/api/users/profile', requireUserOrAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const userSessionCtx = extractSessionToken(req, 'user') || (req as RequestWithSession).verifiedSession!;
+      if (userSessionCtx.role !== 'user') {
+        res.status(403).json({ error: 'User session required to update user profile.' });
+        return;
+      }
+      const { fullName } = req.body || {};
+      if (typeof fullName !== 'string' || !fullName.trim()) {
+        res.status(400).json({ error: 'Please provide a valid display name.' });
+        return;
+      }
+      const updated = await updateAuthenticatedUserProfile(userSessionCtx.sub, fullName);
+      if (!updated) {
+        res.status(404).json({ error: 'User account not found.' });
+        return;
+      }
+      if (req.session?.user) {
+        req.session.user.fullName = updated.fullName;
+        await saveExpressSession(req).catch(() => {});
+      }
+      res.json({ success: true, user: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update profile' });
+    }
+  });
+
+  app.delete('/api/admin/users/:idOrEmail', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const target = decodeURIComponent(String(req.params.idOrEmail || '')).trim();
+      if (!target) {
+        res.status(400).json({ error: 'Missing user identifier' });
+        return;
+      }
+      const deleted = await deleteRegisteredUser(target);
+      res.json({ success: deleted });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete user' });
+    }
+  });
+
+  app.post('/api/admin/users/:idOrEmail/reset', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const target = decodeURIComponent(String(req.params.idOrEmail || '')).trim();
+      if (!target) {
+        res.status(400).json({ error: 'Missing user identifier' });
+        return;
+      }
+      const reset = await resetUserUsageCount(target);
+      res.json({ success: reset });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to reset user usage' });
+    }
+  });
+
+  app.delete('/api/admin/users', requireAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      await deleteAllRegisteredUsers();
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete all users' });
+    }
+  });
+
+  app.post('/api/admin/tools/reset-all', requireAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      await resetAllToolUsage();
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to reset all tool usage' });
+    }
+  });
+
+  app.post('/api/admin/tools/:toolId/reset', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const toolId = decodeURIComponent(String(req.params.toolId || '')).trim();
+      if (!toolId) {
+        res.status(400).json({ error: 'Missing toolId' });
+        return;
+      }
+      await resetToolUsageById(toolId);
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to reset tool usage' });
+    }
+  });
+
+  app.delete('/api/admin/usage-events/:eventId', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const eventId = decodeURIComponent(String(req.params.eventId || '')).trim();
+      if (!eventId) {
+        res.status(400).json({ error: 'Missing eventId' });
+        return;
+      }
+      const deleted = await deleteUsageEventById(eventId);
+      res.json({ success: deleted });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete usage event' });
+    }
+  });
+
+  app.delete('/api/admin/usage-events', requireAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      await clearAllUsageEvents();
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to clear usage events' });
+    }
+  });
+
+  app.post('/api/admin/reset-all', requireAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      await resetAllAdminData();
+      serverStats.totalJobsProcessed = 0;
+      serverStats.totalBytesSaved = 0;
+      serverStats.recentJobs = [];
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to reset dashboard' });
+    }
+  });
+
+  app.post('/api/analytics/tool-usage', async (req: Request, res: Response) => {
+    try {
+      const { toolId, action, details } = req.body || {};
+      if (!toolId || typeof toolId !== 'string') {
+        res.status(400).json({ error: 'Missing toolId' });
+        return;
+      }
+      const callerSession = extractSessionToken(req);
+      const verifiedEmail = callerSession?.role === 'user' ? callerSession.sub : undefined;
+      const verifiedUser = verifiedEmail ? getRegisteredUserByEmail(verifiedEmail) : null;
+      await recordToolUsageEvent({
+        toolId,
+        action: action === 'completed' ? 'completed' : 'opened',
+        userEmail: verifiedUser ? verifiedUser.email : undefined,
+        userName: verifiedUser ? verifiedUser.fullName : undefined,
+        details: typeof details === 'string' ? details : undefined,
+      });
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to record tool usage' });
+    }
+  });
+
+  app.post('/api/admin/sync-supabase', requireAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      const [result, syncedAiCount] = await Promise.all([
+        syncAllLocalUsersToSupabase(),
+        syncAiGenerationsToSupabase(),
+      ]);
+      res.json({ ...result, syncedAiGenerationsCount: syncedAiCount });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to sync with Supabase' });
+    }
+  });
+
+  app.post('/api/admin/test-supabase', requireAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      const result = await testSupabaseConnection();
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to test Supabase connection' });
+    }
+  });
+
+  app.post('/api/admin/connect-schema', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const [result, syncedAiCount] = await Promise.all([
+        connectDatabaseSchemaWithWebsite(req.body?.activeUser),
+        syncAiGenerationsToSupabase(),
+      ]);
+      res.json({ ...result, syncedAiGenerationsCount: syncedAiCount });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to connect database schema' });
+    }
+  });
+
+  // ============================================================================
+  // 2. PUBLIC VIDEO URL ANALYZER & STREAMING DOWNLOADER
+  // ============================================================================
+  const checkSafePublicUrl = (rawUrl: string): SafeUrlCheck => {
+    try {
+      const parsed = new URL(rawUrl);
+      if (!['http:', 'https:'].includes(parsed.protocol)) {
+        return { safe: false, reason: 'Only http:// and https:// URLs are supported.' };
+      }
+      if (parsed.username || parsed.password) {
+        return { safe: false, reason: 'URLs with embedded credentials are not allowed.' };
+      }
+      const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      if (/^\d+$/.test(hostname) || /^0x[0-9a-f]+$/i.test(hostname) || /^0[0-7]+\./.test(hostname)) {
+        return { safe: false, reason: 'Private or numeric IP addresses are not permitted.' };
+      }
+      const blocked = [
+        /^localhost$/,
+        /\.localhost$/,
+        /\.local$/,
+        /\.internal$/,
+        /^metadata\.google\.internal$/,
+        /^0\.0\.0\.0$/,
+        /^0\./,
+        /^127\./,
+        /^10\./,
+        /^192\.168\./,
+        /^172\.(1[6-9]|2[0-9]|3[0-1])\./,
+        /^169\.254\./,
+        /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./,
+        /^::1$/,
+        /^::$/,
+        /^::ffff:/,
+        /^fc[0-9a-f]{2}:/,
+        /^fd[0-9a-f]{2}:/,
+        /^fe[89ab][0-9a-f]:/,
+      ];
+      if (blocked.some((re) => re.test(hostname))) {
+        return { safe: false, reason: 'Local or private network URLs are not permitted.' };
+      }
+      return { safe: true, parsedUrl: parsed };
+    } catch {
+      return { safe: false, reason: 'Please enter a valid URL starting with https://' };
+    }
+  };
+
+  app.post('/api/media/analyze', aiMediaRateLimiter, async (req: Request, res: Response) => {
+    await handleMediaAnalyze(req, res, checkSafePublicUrl);
+  });
+
+  app.post('/api/downloader/analyze', aiMediaRateLimiter, async (req: Request, res: Response) => {
+    await handleMediaAnalyze(req, res, checkSafePublicUrl);
+  });
+
+  app.get('/api/media/download/:token', aiMediaRateLimiter, async (req: Request, res: Response) => {
+    serverStats.totalJobsProcessed += 1;
+    const session = extractSessionToken(req);
+    await handleMediaDownload(req, res, session);
+  });
+
+  // ============================================================================
+  // 3. HUGGING FACE & OPEN-SOURCE AI ENDPOINTS
+  // ============================================================================
+  function resolveVerifiedActorId(req: Request): string {
+    const session = (req as RequestWithSession).verifiedSession || extractSessionToken(req);
+    if (session?.sub) return session.sub;
+    return 'anonymous';
+  }
+
+  function checkAiDailyLimit(res: Response): boolean {
+    const usage = getDailyAiUsageSummary();
+    if (usage.remaining <= 0) {
+      res.status(429).json({
+        error: `Daily AI generation quota (${usage.limit} runs) reached for ${usage.date}. Please try again tomorrow.`,
+      });
+      return false;
+    }
+    return true;
+  }
+
+  function decodeBase64DataUrl(dataUrl: string): Buffer {
+    const clean = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+    return Buffer.from(clean, 'base64');
+  }
+
+  function authorizeJobAssetAccess(
+    req: Request,
+    res: Response,
+    jobId: string,
+    jobOwnerId?: string
+  ): boolean {
+    const session = extractSessionToken(req);
+    if (session) {
+      if (session.role === 'admin' || (jobOwnerId && jobOwnerId === session.sub)) {
+        return true;
+      }
+      res.status(403).json({ error: 'You do not have permission to access this generation output.' });
+      return false;
+    }
+
+    const accessToken = typeof req.query.access === 'string' ? req.query.access.trim() : '';
+    if (!accessToken) {
+      res.status(401).json({ error: 'Authentication required to access generated outputs.' });
+      return false;
+    }
+
+    const verified = verifyOutputAccessToken(accessToken, jobId);
+    if (!verified || (jobOwnerId && verified.userId !== jobOwnerId)) {
+      res.status(403).json({ error: 'Invalid or expired output access token.' });
+      return false;
+    }
+    return true;
+  }
+
+  // Live availability, model catalog, usage quota & async job status polling
+  app.get('/api/ai/status', async (req: Request, res: Response) => {
+    try {
+      const callerSession = extractSessionToken(req);
+      const jobId = typeof req.query.jobId === 'string' ? req.query.jobId.trim() : '';
+      if (jobId) {
+        if (!callerSession) {
+          res.status(401).json({ error: 'Authentication required to inspect AI generation jobs.' });
+          return;
+        }
+        const job = getAiGenerationById(jobId);
+        if (!job) {
+          res.status(404).json({ error: 'AI generation job not found.' });
+          return;
+        }
+        if (callerSession.role !== 'admin' && job.userId !== callerSession.sub) {
+          res.status(403).json({ error: 'You do not have permission to view this AI generation job.' });
+          return;
+        }
+        const outputFilename = job.outputUrl?.startsWith('/api/ai/outputs/')
+          ? job.outputUrl.split('?')[0].split('/').pop() || ''
+          : '';
+        const downloadAvailable = Boolean(
+          getActiveJobBuffer(jobId) ||
+            (outputFilename && (await checkOutputAssetExists(outputFilename))) ||
+            (await checkOutputAssetExists(`${jobId}.mp4`))
+        );
+        res.json({
+          job: {
+            ...job,
+            outputUrl: appendOutputAccessUrl(job.outputUrl, job.id, job.userId),
+          },
+          downloadAvailable,
+        });
+        return;
+      }
+
+      const requestedUserId =
+        typeof req.query.userId === 'string' ? req.query.userId.trim() : undefined;
+      let scopedGenerations: ReturnType<typeof listRecentAiGenerations> = [];
+      if (callerSession?.role === 'admin') {
+        scopedGenerations = listRecentAiGenerations(requestedUserId, 25);
+      } else if (callerSession?.role === 'user') {
+        scopedGenerations = listRecentAiGenerations(callerSession.sub, 25);
+      }
+
+      const signedGenerations = scopedGenerations.map((g) => ({
+        ...g,
+        outputUrl: appendOutputAccessUrl(g.outputUrl, g.id, g.userId),
+      }));
+
+      const availability = await checkHuggingFaceAvailability();
+      res.json({
+        ...availability,
+        catalog: AI_MODEL_CATALOG,
+        usage: getDailyAiUsageSummary(),
+        recentGenerations: signedGenerations,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to inspect AI provider status',
+      });
+    }
+  });
+
+  // Pollinations AI unified backend routes (dynamic models, text, chat, image, image-edit, audio TTS, video)
+  app.use(
+    '/api/pollinations',
+    createPollinationsRouter({
+      requireUserOrAdminAuth,
+      extractSession: extractSessionToken,
+      rateLimiter: aiMediaRateLimiter,
+      signOutputUrl: appendOutputAccessUrl,
+    })
+  );
+
+  // Confined generated output asset retrieval (owner/admin Bearer session or HMAC access token)
+  app.get('/api/ai/outputs/:filename', async (req: Request, res: Response) => {
+    const filename = String(req.params.filename || '').trim();
+    const jobId = path.parse(filename).name;
+    const job = getAiGenerationById(jobId);
+    if (!authorizeJobAssetAccess(req, res, jobId, job?.userId)) {
+      return;
+    }
+
+    const asset = await resolveOutputAssetBuffer(filename);
+    if (!asset) {
+      res.status(404).json({ error: 'Generated output file not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', job?.mimeType || asset.mimeType);
+    res.setHeader('Content-Length', String(asset.buffer.length));
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.send(asset.buffer);
+  });
+
+  // Download async completed video/image job
+  app.get('/api/ai/jobs/:jobId/download', async (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId || '').trim();
+    const job = getAiGenerationById(jobId);
+    if (!authorizeJobAssetAccess(req, res, jobId, job?.userId)) {
+      return;
+    }
+
+    const cached = getActiveJobBuffer(jobId);
+    if (cached) {
+      res.setHeader('Content-Type', cached.mimeType);
+      res.setHeader('Content-Length', String(cached.buffer.length));
+      res.setHeader('Content-Disposition', `inline; filename="${cached.filename}"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(cached.buffer);
+      return;
+    }
+
+    const candidates: string[] = [];
+    if (job?.outputUrl?.startsWith('/api/ai/outputs/')) {
+      const explicitName = job.outputUrl.split('?')[0].split('/').pop();
+      if (explicitName) candidates.push(explicitName);
+    }
+    candidates.push(`${jobId}.mp4`, `${jobId}.png`);
+
+    for (const candidate of candidates) {
+      const asset = await resolveOutputAssetBuffer(candidate);
+      if (asset) {
+        res.setHeader('Content-Type', job?.mimeType || asset.mimeType);
+        res.setHeader('Content-Length', String(asset.buffer.length));
+        res.setHeader('Content-Disposition', `inline; filename="${asset.filename}"`);
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        res.send(asset.buffer);
+        return;
+      }
+    }
+
+    res.status(404).json({ error: 'Generated file is not ready or has expired.' });
+  });
+
+  // Structured AI Prompt Enhancer
+  app.post(
+    '/api/ai/prompt-enhance',
+    requireUserOrAdminAuth,
+    aiMediaRateLimiter,
+    async (req: Request, res: Response) => {
+      try {
+        const { prompt, mode = 'image', style, motion } = req.body || {};
+        if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+          res.status(400).json({ error: 'Please enter a prompt to enhance.' });
+          return;
+        }
+        const safeMode = mode === 'video' ? 'video' : mode === 'edit' ? 'edit' : 'image';
+        const enhanced = await enhanceAiPrompt({
+          prompt,
+          mode: safeMode,
+          style: typeof style === 'string' ? style : undefined,
+          motion: typeof motion === 'string' ? motion : undefined,
+        });
+        res.json(enhanced);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed to enhance prompt.',
+        });
+      }
+    }
+  );
+
+  // Text-to-Image Generation (Cloudflare Workers AI primary + Hugging Face fallback)
+  const handleAiImageGeneration = async (req: Request, res: Response) => {
+    const cfCreds = getCloudflareCredentials();
+    const {
+      prompt,
+      model,
+      style = 'photorealistic',
+      aspectRatio = '1:1',
+      quality = 'standard',
+      negativePrompt,
+      variations = 1,
+      allowPaidProviders = false,
+      enhancedPrompt,
+      referenceImageBase64,
+    } = req.body || {};
+    const requestedModel =
+      typeof model === 'string' && model.trim()
+        ? model.trim()
+        : cfCreds.configured
+        ? '@cf/black-forest-labs/flux-1-schnell'
+        : 'black-forest-labs/FLUX.1-schnell';
+    const verifiedUserId = resolveVerifiedActorId(req);
+    const clientIp = req.ip || 'unknown';
+
+    if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+      res.status(400).json({ error: 'Please enter a text prompt describing the image you want to create.' });
+      return;
+    }
+
+    if (!checkAiDailyLimit(res)) return;
+
+    const jobId = `imgjob-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+    try {
+      // If a legacy caller sends referenceImageBase64, run true image-to-image editing instead of faking with T2I
+      if (typeof referenceImageBase64 === 'string' && referenceImageBase64.length > 64) {
+        const editRes = await editImageWithHuggingFace({
+          imageBase64: referenceImageBase64,
+          instruction: prompt,
+          model: typeof model === 'string' ? model : 'Qwen/Qwen-Image-Edit',
+          allowPaidProviders: Boolean(allowPaidProviders),
+        });
+        const imgBuf = decodeBase64DataUrl(editRes.dataUrl);
+        const outputUrl = await saveOutputFileToDurableStorage(jobId, imgBuf, '.png', 'image/png');
+        incrementDailyAiUsage();
+        await recordAiGeneration({
+          id: jobId,
+          userId: verifiedUserId,
+          toolType: 'ai-image-edit',
+          modelName: editRes.model,
+          provider: editRes.provider,
+          license: editRes.license,
+          originalPrompt: prompt.trim(),
+          enhancedPrompt: typeof enhancedPrompt === 'string' ? enhancedPrompt : undefined,
+          status: 'completed',
+          progress: 100,
+          statusMessage: 'Image edited cleanly',
+          outputUrl,
+          mimeType: 'image/png',
+        });
+        serverStats.totalJobsProcessed += 1;
+        res.json({
+          ...editRes,
+          variations: [
+            {
+              dataUrl: editRes.dataUrl,
+              mimeType: 'image/png',
+              width: 1024,
+              height: 1024,
+              seed: 0,
+            },
+          ],
+          jobId,
+          outputUrl: appendOutputAccessUrl(outputUrl, jobId, verifiedUserId),
+          usage: getDailyAiUsageSummary(),
+          cloudflareQuota: getCloudflareQuotaSummary(cfCreds.configured),
+        });
+        return;
+      }
+
+      const result = await generateOpenSourceImage({
+        prompt,
+        model: requestedModel,
+        style: String(style),
+        aspectRatio: String(aspectRatio),
+        quality: quality === '2k' ? '2k' : 'standard',
+        negativePrompt: typeof negativePrompt === 'string' ? negativePrompt : undefined,
+        variations: Number(variations) || 1,
+        allowPaidProviders: Boolean(allowPaidProviders),
+        clientIp,
+        userId: verifiedUserId,
+      });
+
+      const primaryBuf = decodeBase64DataUrl(result.dataUrl);
+      const outputUrl = await saveOutputFileToDurableStorage(jobId, primaryBuf, '.png', 'image/png');
+      incrementDailyAiUsage();
+      await recordAiGeneration({
+        id: jobId,
+        userId: verifiedUserId,
+        toolType: 'ai-image',
+        modelName: result.model,
+        provider: result.provider,
+        license: result.license,
+        originalPrompt: prompt.trim(),
+        enhancedPrompt: typeof enhancedPrompt === 'string' ? enhancedPrompt : undefined,
+        status: 'completed',
+        progress: 100,
+        statusMessage: 'Image generated cleanly',
+        outputUrl,
+        mimeType: 'image/png',
+      });
+
+      serverStats.totalJobsProcessed += 1;
+      res.json({
+        ...result,
+        jobId,
+        outputUrl: appendOutputAccessUrl(outputUrl, jobId, verifiedUserId),
+        usage: getDailyAiUsageSummary(),
+        cloudflareQuota: getCloudflareQuotaSummary(cfCreds.configured),
+      });
+    } catch (err: unknown) {
+      const classified = classifyProviderError(err, requestedModel);
+      console.error('AI Image Generation Error:', classified.message);
+      res.status(classified.status).json({
+        error: classified.message,
+        cloudflareQuota: getCloudflareQuotaSummary(cfCreds.configured),
+      });
+    }
+  };
+
+  app.post('/api/ai/image', requireUserOrAdminAuth, aiMediaRateLimiter, handleAiImageGeneration);
+  app.post('/api/ai/generate-image', requireUserOrAdminAuth, aiMediaRateLimiter, handleAiImageGeneration);
+
+  // Dedicated True Image-to-Image Editing (/api/ai/image-edit)
+  app.post('/api/ai/image-edit', requireUserOrAdminAuth, aiMediaRateLimiter, async (req: Request, res: Response) => {
+    const {
+      imageBase64,
+      instruction,
+      model = 'Qwen/Qwen-Image-Edit',
+      allowPaidProviders = false,
+      enhancedPrompt,
+    } = req.body || {};
+    const verifiedUserId = resolveVerifiedActorId(req);
+
+    if (!imageBase64 || typeof imageBase64 !== 'string' || imageBase64.length < 64) {
+      res.status(400).json({ error: 'Please upload a valid PNG, JPG, or WebP image to edit.' });
+      return;
+    }
+    if (!instruction || typeof instruction !== 'string' || !instruction.trim()) {
+      res.status(400).json({ error: 'Please provide editing instructions (e.g., change jacket to red leather).' });
+      return;
+    }
+    if (!checkAiDailyLimit(res)) return;
+
+    const jobId = `editjob-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      const result = await editImageWithHuggingFace({
+        imageBase64,
+        instruction,
+        model: String(model),
+        allowPaidProviders: Boolean(allowPaidProviders),
+      });
+      const outBuf = decodeBase64DataUrl(result.dataUrl);
+      const outputUrl = await saveOutputFileToDurableStorage(jobId, outBuf, '.png', 'image/png');
+      incrementDailyAiUsage();
+      await recordAiGeneration({
+        id: jobId,
+        userId: verifiedUserId,
+        toolType: 'ai-image-edit',
+        modelName: result.model,
+        provider: result.provider,
+        license: result.license,
+        originalPrompt: instruction.trim(),
+        enhancedPrompt: typeof enhancedPrompt === 'string' ? enhancedPrompt : undefined,
+        status: 'completed',
+        progress: 100,
+        statusMessage: 'Image edit complete',
+        outputUrl,
+        mimeType: 'image/png',
+      });
+      serverStats.totalJobsProcessed += 1;
+      res.json({
+        ...result,
+        jobId,
+        outputUrl: appendOutputAccessUrl(outputUrl, jobId, verifiedUserId),
+        usage: getDailyAiUsageSummary(),
+      });
+    } catch (err: unknown) {
+      const classified = classifyProviderError(err, String(model));
+      console.error('Hugging Face AI Image Edit Error:', classified.message);
+      res.status(classified.status).json({ error: classified.message });
+    }
+  });
+
+  // Dedicated AI Background Remover (/api/ai/background-remove + /api/ai/remove-background)
+  const handleBackgroundRemove = async (req: Request, res: Response) => {
+    const {
+      imageBase64,
+      model = 'briaai/RMBG-2.0',
+      allowPaidProviders = false,
+    } = req.body || {};
+    const verifiedUserId = resolveVerifiedActorId(req);
+    if (!imageBase64 || typeof imageBase64 !== 'string' || imageBase64.length < 64) {
+      res.status(400).json({ error: 'Please upload a valid PNG, JPG, JPEG, or WebP image to remove its background.' });
+      return;
+    }
+    if (!checkAiDailyLimit(res)) return;
+
+    const jobId = `bgjob-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      const result = await removeOpenSourceImageBackground(
+        imageBase64,
+        typeof model === 'string' ? model : 'briaai/RMBG-2.0',
+        Boolean(allowPaidProviders)
+      );
+      const outBuf = decodeBase64DataUrl(result.dataUrl);
+      const outputUrl = await saveOutputFileToDurableStorage(jobId, outBuf, '.png', 'image/png');
+      incrementDailyAiUsage();
+      await recordAiGeneration({
+        id: jobId,
+        userId: verifiedUserId,
+        toolType: 'bg-remove',
+        modelName: result.model,
+        provider: result.provider,
+        license: result.license,
+        originalPrompt: 'Background Removal',
+        status: 'completed',
+        progress: 100,
+        statusMessage: `Cutout ready (${result.width}x${result.height})`,
+        outputUrl,
+        mimeType: 'image/png',
+      });
+      serverStats.totalJobsProcessed += 1;
+      res.json({
+        ...result,
+        jobId,
+        outputUrl: appendOutputAccessUrl(outputUrl, jobId, verifiedUserId),
+        usage: getDailyAiUsageSummary(),
+      });
+    } catch (err: unknown) {
+      const classified = classifyProviderError(err, String(model));
+      console.error('AI Background Removal Error:', classified.message);
+      res.status(classified.status).json({ error: classified.message });
+    }
+  };
+
+  app.post('/api/ai/background-remove', requireUserOrAdminAuth, aiMediaRateLimiter, handleBackgroundRemove);
+  app.post('/api/ai/remove-background', requireUserOrAdminAuth, aiMediaRateLimiter, handleBackgroundRemove);
+
+  // Server Background Replacement Composite (/api/ai/background-replace)
+  app.post('/api/ai/background-replace', requireUserOrAdminAuth, aiMediaRateLimiter, async (req: Request, res: Response) => {
+    const {
+      cutoutBase64,
+      backgroundType = 'transparent',
+      backgroundColor,
+      backgroundImageBase64,
+      scale = 1,
+      offsetX = 0,
+      offsetY = 0,
+    } = req.body || {};
+    const verifiedUserId = resolveVerifiedActorId(req);
+
+    if (!cutoutBase64 || typeof cutoutBase64 !== 'string' || cutoutBase64.length < 64) {
+      res.status(400).json({ error: 'Missing transparent foreground cutout image.' });
+      return;
+    }
+
+    const jobId = `bgrep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      const safeType =
+        backgroundType === 'image' ? 'image' : backgroundType === 'color' ? 'color' : 'transparent';
+      const result = await replaceImageBackgroundServer({
+        cutoutBase64,
+        backgroundType: safeType,
+        backgroundColor: typeof backgroundColor === 'string' ? backgroundColor : undefined,
+        backgroundImageBase64:
+          typeof backgroundImageBase64 === 'string' ? backgroundImageBase64 : undefined,
+        scale: Number(scale) || 1,
+        offsetX: Number(offsetX) || 0,
+        offsetY: Number(offsetY) || 0,
+      });
+      const outBuf = decodeBase64DataUrl(result.dataUrl);
+      const outputUrl = await saveOutputFileToDurableStorage(jobId, outBuf, '.png', 'image/png');
+      await recordAiGeneration({
+        id: jobId,
+        userId: verifiedUserId,
+        toolType: 'bg-replace',
+        modelName: 'FFmpeg RGBA Compositor',
+        provider: 'Local Server Engine',
+        license: 'Unrestricted',
+        originalPrompt: `Background Replace (${safeType})`,
+        status: 'completed',
+        progress: 100,
+        statusMessage: 'Background composite ready',
+        outputUrl,
+        mimeType: 'image/png',
+      });
+      res.json({
+        ...result,
+        jobId,
+        outputUrl: appendOutputAccessUrl(outputUrl, jobId, verifiedUserId),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to composite background.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // AI Video Generation (Supports both Async Queue Polling + Direct MP4 response)
+  const handleAiVideoGeneration = async (req: Request, res: Response) => {
+    const {
+      prompt,
+      imageBase64,
+      model = 'Lightricks/LTX-Video-Distilled',
+      style = 'cinematic',
+      motion = 'zoom-in',
+      aspectRatio = '9:16',
+      duration = 5,
+      resolution = '720p',
+      allowPaidProviders = false,
+      enhancedPrompt,
+      async: asyncMode = false,
+    } = req.body || {};
+    const verifiedUserId = resolveVerifiedActorId(req);
+
+    const cleanPrompt = typeof prompt === 'string' ? prompt.trim().slice(0, 800) : '';
+    const hasImage = typeof imageBase64 === 'string' && imageBase64.length > 64;
+
+    if (!cleanPrompt && !hasImage) {
+      res.status(400).json({ error: 'Please provide a text prompt or upload an image to animate.' });
+      return;
+    }
+    if (!checkAiDailyLimit(res)) return;
+
+    const durSec = Math.min(10, Math.max(3, Math.round(Number(duration) || 5)));
+    const safeAspect: '9:16' | '16:9' | '1:1' | '4:5' =
+      aspectRatio === '16:9' || aspectRatio === '1:1' || aspectRatio === '4:5'
+        ? aspectRatio
+        : '9:16';
+    const safeResolution: '480p' | '720p' = resolution === '480p' ? '480p' : '720p';
+    const safeMotion =
+      motion === 'zoom-out' ||
+      motion === 'pan-right' ||
+      motion === 'pan-left' ||
+      motion === 'tilt-up' ||
+      motion === 'orbit'
+        ? motion
+        : 'zoom-in';
+    const safeModel = typeof model === 'string' && model.trim() ? model.trim() : 'Lightricks/LTX-Video-Distilled';
+    const jobId = `vidjob-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+    if (asyncMode === true) {
+      await recordAiGeneration({
+        id: jobId,
+        userId: verifiedUserId,
+        toolType: 'ai-video',
+        modelName: safeModel,
+        provider: safeModel.startsWith('Wan-AI/') ? 'HuggingFace Inference Provider' : 'HF Space (Free)',
+        license: safeModel.startsWith('Wan-AI/') ? 'Apache-2.0' : 'LTX Open License',
+        originalPrompt: cleanPrompt || 'Image-to-Video Animation',
+        enhancedPrompt: typeof enhancedPrompt === 'string' ? enhancedPrompt : undefined,
+        status: 'queued',
+        progress: 10,
+        statusMessage: 'Queued for AI video generation...',
+      });
+
+      // Kick off background processing immediately
+      void (async () => {
+        try {
+          await updateAiGenerationStatus(jobId, {
+            status: 'processing',
+            progress: 28,
+            statusMessage: hasImage
+              ? `Animating uploaded image with ${safeModel}...`
+              : `Synthesizing AI video frames with ${safeModel}...`,
+          });
+
+          const result = await generateOpenSourceVideo({
+            prompt: cleanPrompt,
+            imageBase64: hasImage ? imageBase64 : undefined,
+            model: safeModel,
+            style: String(style),
+            motion: safeMotion,
+            aspectRatio: safeAspect,
+            duration: durSec,
+            resolution: safeResolution,
+            allowPaidProviders: Boolean(allowPaidProviders),
+          });
+
+          const filename = `ai_video_${safeAspect.replace(':', 'x')}_${durSec}s.mp4`;
+          await saveOutputFileToDurableStorage(jobId, result.buffer, '.mp4', 'video/mp4');
+          setActiveJobBuffer(jobId, result.buffer, 'video/mp4', filename);
+          incrementDailyAiUsage();
+
+          await updateAiGenerationStatus(jobId, {
+            status: 'completed',
+            progress: 100,
+            statusMessage: 'MP4 video ready!',
+            modelName: result.model,
+            provider: result.provider,
+            license: result.license,
+            mimeType: 'video/mp4',
+            outputUrl: `/api/ai/jobs/${jobId}/download`,
+          });
+
+          serverStats.totalJobsProcessed += 1;
+          serverStats.recentJobs.unshift({
+            id: `srv-${Date.now().toString().slice(-4)}`,
+            type: 'ai-video',
+            name: filename,
+            status: 'completed',
+            inputSize: result.buffer.length,
+            outputSize: result.buffer.length,
+            createdAt: Date.now(),
+          });
+        } catch (err: unknown) {
+          const classified = classifyProviderError(err, safeModel);
+          console.error('Async AI Video Job Error:', classified.message);
+          await updateAiGenerationStatus(jobId, {
+            status: 'failed',
+            progress: 0,
+            statusMessage: 'Video generation failed',
+            errorMessage: classified.message,
+          });
+        }
+      })();
+
+      res.status(202).json({
+        jobId,
+        status: 'queued',
+        progress: 10,
+        statusMessage: 'Queued for AI video generation...',
+        model: safeModel,
+      });
+      return;
+    }
+
+    try {
+      const result = await generateOpenSourceVideo({
+        prompt: cleanPrompt,
+        imageBase64: hasImage ? imageBase64 : undefined,
+        model: safeModel,
+        style: String(style),
+        motion: safeMotion,
+        aspectRatio: safeAspect,
+        duration: durSec,
+        resolution: safeResolution,
+        allowPaidProviders: Boolean(allowPaidProviders),
+      });
+
+      const diskUrl = await saveOutputFileToDurableStorage(jobId, result.buffer, '.mp4', 'video/mp4');
+      incrementDailyAiUsage();
+      await recordAiGeneration({
+        id: jobId,
+        userId: verifiedUserId,
+        toolType: 'ai-video',
+        modelName: result.model,
+        provider: result.provider,
+        license: result.license,
+        originalPrompt: cleanPrompt || 'Image-to-Video Animation',
+        enhancedPrompt: typeof enhancedPrompt === 'string' ? enhancedPrompt : undefined,
+        status: 'completed',
+        progress: 100,
+        statusMessage: 'MP4 video ready!',
+        outputUrl: diskUrl,
+        mimeType: 'video/mp4',
+      });
+
+      serverStats.totalJobsProcessed += 1;
+      serverStats.recentJobs.unshift({
+        id: `srv-${Date.now().toString().slice(-4)}`,
+        type: 'ai-video',
+        name: `ai_video_${safeAspect.replace(':', 'x')}_${durSec}s.mp4`,
+        status: 'completed',
+        inputSize: result.buffer.length,
+        outputSize: result.buffer.length,
+        createdAt: Date.now(),
+      });
+
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Length', String(result.buffer.length));
+      res.setHeader('X-AI-Model', result.model);
+      res.setHeader('X-AI-Provider', result.provider);
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(result.buffer);
+    } catch (err: unknown) {
+      const classified = classifyProviderError(err, safeModel);
+      console.error('Open-Source AI Video Error:', classified.message);
+      res.status(classified.status).json({ error: classified.message });
+    }
+  };
+
+  app.post('/api/ai/video', requireUserOrAdminAuth, aiMediaRateLimiter, handleAiVideoGeneration);
+  app.post('/api/ai/generate-video', requireUserOrAdminAuth, aiMediaRateLimiter, handleAiVideoGeneration);
+
+  // ============================================================================
+  // 3B. HIGH-FIDELITY SERVER VIDEO COMPRESSOR (STRICT SIZE REDUCTION + QUALITY)
+  // ============================================================================
+  app.post(
+    '/api/media/compress-video',
+    requireUserOrAdminAuth,
+    aiMediaRateLimiter,
+    enforceVideoUploadLimitHeader,
+    express.raw({ type: '*/*', limit: '2100mb' }),
+    async (req: Request, res: Response) => {
+      const bodyBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const allowedMB = getAllowedVideoUploadMB((req as RequestWithSession).verifiedSession);
+      if (bodyBuffer.length > allowedMB * 1024 * 1024) {
+        res.status(413).json({
+          error: `Uploaded video exceeds the maximum allowed limit of ${allowedMB} MB for your current plan.`,
+        });
+        return;
+      }
+      if (bodyBuffer.length < 128) {
+        res.status(400).json({ error: 'Missing or empty video file payload.' });
+        return;
+      }
+
+      const preset = String(req.query.preset || 'balanced');
+      const resolutionScale = Math.min(1.0, Math.max(0.25, Number(req.query.resolutionScale) || 1.0));
+      const includeAudio = String(req.query.includeAudio ?? 'true') !== 'false';
+      const targetBitrateMbps = Number(req.query.targetBitrateMbps) || 0;
+      const fps = Math.min(60, Math.max(15, Number(req.query.fps) || 0));
+
+      const tempFiles: string[] = [];
+
+      try {
+        const inPath = createConfinedTempPath('compress-in', '.mp4');
+        const outPath = createConfinedTempPath('compress-out', '.mp4');
+        tempFiles.push(inPath, outPath);
+
+        await fs.promises.writeFile(inPath, bodyBuffer);
+        const probe = await runFfprobe(inPath);
+
+        const inputSize = bodyBuffer.length;
+        const durationSec = Math.max(0.5, probe.durationSec);
+        const sourceTotalBps = Math.max(
+          100000,
+          probe.bitRateBps > 0 ? probe.bitRateBps : Math.round((inputSize * 8) / durationSec)
+        );
+
+        // Determine compression ratio & perceptual CRF based on selected preset
+        // Always strictly smaller than source bitrate while preserving crisp visual detail
+        let ratio = 0.54;
+        let crf = 22;
+        let ffmpegPreset = 'medium';
+
+        if (preset === 'high') {
+          ratio = 0.72;
+          crf = 20;
+          ffmpegPreset = 'medium';
+        } else if (preset === 'small') {
+          ratio = 0.36;
+          crf = 25;
+          ffmpegPreset = 'medium';
+        } else if (preset === 'social') {
+          ratio = 0.60;
+          crf = 21;
+          ffmpegPreset = 'fast';
+        } else if (preset === 'custom' && targetBitrateMbps > 0) {
+          const requestedBps = targetBitrateMbps * 1_000_000;
+          ratio = Math.min(0.82, Math.max(0.18, requestedBps / sourceTotalBps));
+          crf = ratio > 0.65 ? 20 : ratio > 0.45 ? 22 : 25;
+          ffmpegPreset = 'medium';
+        }
+
+        const audioBps =
+          includeAudio && probe.hasAudio
+            ? Math.min(128000, Math.max(48000, Math.round(sourceTotalBps * 0.14)))
+            : 0;
+        const targetTotalBps = Math.max(70000, Math.round(sourceTotalBps * ratio));
+        const targetVideoBps = Math.max(45000, targetTotalBps - audioBps);
+        const targetVideoKbps = Math.max(45, Math.round(targetVideoBps / 1000));
+        const audioKbps = Math.max(48, Math.round(audioBps / 1000));
+
+        const vfParts: string[] = [];
+        if (resolutionScale < 0.99) {
+          const scaledW = Math.max(160, Math.round((probe.width * resolutionScale) / 2) * 2);
+          const scaledH = Math.max(120, Math.round((probe.height * resolutionScale) / 2) * 2);
+          vfParts.push(`scale=${scaledW}:${scaledH}:flags=lanczos`);
+        } else if (probe.width % 2 !== 0 || probe.height % 2 !== 0) {
+          const evenW = Math.round(probe.width / 2) * 2;
+          const evenH = Math.round(probe.height / 2) * 2;
+          vfParts.push(`scale=${evenW}:${evenH}:flags=lanczos`);
+        }
+        vfParts.push('setsar=1', 'format=yuv420p');
+
+        const buildEncodeArgs = (crfVal: number, maxKbps: number, forceAbr: boolean): string[] => {
+          const args = [
+            '-y',
+            '-i', inPath,
+            '-vf', vfParts.join(','),
+            ...(fps > 0 ? ['-r', String(fps)] : []),
+            '-c:v', 'libx264',
+            '-preset', ffmpegPreset,
+            '-profile:v', 'high',
+          ];
+          if (forceAbr) {
+            args.push(
+              '-b:v', `${Math.max(40, Math.round(maxKbps * 0.85))}k`,
+              '-maxrate', `${maxKbps}k`,
+              '-bufsize', `${maxKbps * 2}k`
+            );
+          } else {
+            args.push(
+              '-crf', String(crfVal),
+              '-maxrate', `${maxKbps}k`,
+              '-bufsize', `${maxKbps * 2}k`
+            );
+          }
+          if (includeAudio && probe.hasAudio) {
+            args.push('-c:a', 'aac', '-b:a', `${audioKbps}k`);
+          } else {
+            args.push('-an');
+          }
+          args.push('-movflags', '+faststart', '-f', 'mp4', outPath);
+          return args;
+        };
+
+        await runFfmpeg(buildEncodeArgs(crf, targetVideoKbps, false), 240000);
+        let outStat = await fs.promises.stat(outPath);
+
+        // Size Guard: ensure output is strictly smaller than uploaded video
+        if (outStat.size >= inputSize * 0.96) {
+          const tighterVideoKbps = Math.max(40, Math.round(targetVideoKbps * 0.72));
+          await runFfmpeg(buildEncodeArgs(Math.min(28, crf + 3), tighterVideoKbps, true), 240000);
+          outStat = await fs.promises.stat(outPath);
+        }
+
+        const compressedBytes = await fs.promises.readFile(outPath);
+        serverStats.totalJobsProcessed += 1;
+        serverStats.totalBytesSaved += Math.max(0, inputSize - compressedBytes.length);
+        serverStats.recentJobs.unshift({
+          id: `srv-${Date.now().toString().slice(-4)}`,
+          type: 'video-compress',
+          name: `compressed_${preset}.mp4`,
+          status: 'completed',
+          inputSize,
+          outputSize: compressedBytes.length,
+          createdAt: Date.now(),
+        });
+
+        res.setHeader('Content-Type', 'video/mp4');
+        res.setHeader('Content-Length', String(compressedBytes.length));
+        res.setHeader('X-Original-Size', String(inputSize));
+        res.setHeader('X-Compressed-Size', String(compressedBytes.length));
+        res.setHeader('X-Video-Duration', String(durationSec));
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(compressedBytes);
+      } catch (err: any) {
+        const msg = err?.message || 'Failed to compress video.';
+        console.error('Server Video Compression Error:', msg);
+        res.status(500).json({ error: msg });
+      } finally {
+        await removeTempFiles(tempFiles);
+      }
+    }
+  );
+
+  // ============================================================================
+  // 4. SOCIAL MEDIA VIDEO RESIZER API (ANY ASPECT RATIO + BLUR/COVER/CONTAIN)
+  // ============================================================================
+  app.post('/api/media/resize-video', requireUserOrAdminAuth, aiMediaRateLimiter, async (req: Request, res: Response) => {
+    const {
+      videoBase64,
+      width,
+      height,
+      fitMode = 'blur',
+      bgColor = '#000000',
+    } = req.body || {};
+
+    if (!videoBase64 || typeof videoBase64 !== 'string') {
+      res.status(400).json({ error: 'Missing video data to resize.' });
+      return;
+    }
+
+    // Validate dimensions (must be even integers between 120 and 3840)
+    const rawW = Number(width);
+    const rawH = Number(height);
+    if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW < 120 || rawH < 120 || rawW > 3840 || rawH > 3840) {
+      res.status(400).json({ error: 'Target dimensions must be between 120px and 3840px.' });
+      return;
+    }
+    const targetW = Math.round(rawW / 2) * 2;
+    const targetH = Math.round(rawH / 2) * 2;
+
+    // Validate hex color strictly to prevent filter injection
+    const safeHex = /^#[0-9A-Fa-f]{6}$/.test(String(bgColor))
+      ? String(bgColor).slice(1)
+      : '000000';
+
+    const allowedFitModes = ['blur', 'cover', 'contain'];
+    const safeFitMode = allowedFitModes.includes(fitMode) ? fitMode : 'blur';
+
+    const tempFiles: string[] = [];
+
+    try {
+      const base64Data = videoBase64.includes(',') ? videoBase64.split(',')[1] : videoBase64;
+      const inputBuffer = Buffer.from(base64Data, 'base64');
+      if (inputBuffer.length < 100 || inputBuffer.length > 60 * 1024 * 1024) {
+        res.status(400).json({ error: 'Video file size must be under 60MB for instant server resize.' });
+        return;
+      }
+
+      const inVideoPath = createConfinedTempPath('resize-in', '.mp4');
+      const outVideoPath = createConfinedTempPath('resize-out', '.mp4');
+      tempFiles.push(inVideoPath, outVideoPath);
+
+      await fs.promises.writeFile(inVideoPath, inputBuffer);
+
+      let filterArgs: string[];
+      if (safeFitMode === 'cover') {
+        filterArgs = [
+          '-vf',
+          `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase,crop=${targetW}:${targetH},setsar=1,format=yuv420p`,
+        ];
+      } else if (safeFitMode === 'contain') {
+        filterArgs = [
+          '-vf',
+          `scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:color=0x${safeHex},setsar=1,format=yuv420p`,
+        ];
+      } else {
+        // Blur background fill
+        filterArgs = [
+          '-filter_complex',
+          `[0:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=increase,crop=${targetW}:${targetH},boxblur=20:4,eq=brightness=-0.12[bg];[0:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[vout]`,
+          '-map', '[vout]',
+          '-map', '0:a?',
+        ];
+      }
+
+      await runFfmpeg([
+        '-y',
+        '-i', inVideoPath,
+        ...filterArgs,
+        '-c:v', 'libx264',
+        '-preset', 'ultrafast',
+        '-crf', '23',
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac',
+        '-b:a', '128k',
+        '-movflags', '+faststart',
+        outVideoPath,
+      ]);
+
+      const resizedBytes = await fs.promises.readFile(outVideoPath);
+      serverStats.totalJobsProcessed += 1;
+      serverStats.recentJobs.unshift({
+        id: `srv-${Date.now().toString().slice(-4)}`,
+        type: 'social-resize',
+        name: `social_${targetW}x${targetH}_${safeFitMode}.mp4`,
+        status: 'completed',
+        inputSize: inputBuffer.length,
+        outputSize: resizedBytes.length,
+        createdAt: Date.now(),
+      });
+
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Length', String(resizedBytes.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(resizedBytes);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to resize video';
+      console.error('Social Video Resize Error:', msg);
+      res.status(500).json({ error: msg });
+    } finally {
+      await removeTempFiles(tempFiles);
+    }
+  });
+
+  // ============================================================================
+  // 5. SEO ROBOTS.TXT & SITEMAP.XML
+  // ============================================================================
+  app.get('/robots.txt', (_req: Request, res: Response) => {
+    res.type('text/plain').send(
+      `User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /admin\nSitemap: https://vidoclip.com/sitemap.xml`
+    );
+  });
+
+  app.get('/sitemap.xml', (_req: Request, res: Response) => {
+    const baseUrl = 'https://vidoclip.com';
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>${baseUrl}/</loc><priority>1.0</priority><changefreq>daily</changefreq></url>
+  <url><loc>${baseUrl}/ai-video-creator</loc><priority>0.9</priority><changefreq>weekly</changefreq></url>
+  <url><loc>${baseUrl}/ai-image-studio</loc><priority>0.9</priority><changefreq>weekly</changefreq></url>
+  <url><loc>${baseUrl}/ai-image-editor</loc><priority>0.9</priority><changefreq>weekly</changefreq></url>
+  <url><loc>${baseUrl}/bg-remover</loc><priority>0.9</priority><changefreq>weekly</changefreq></url>
+  <url><loc>${baseUrl}/social-resizer</loc><priority>0.9</priority><changefreq>weekly</changefreq></url>
+  <url><loc>${baseUrl}/video-compressor</loc><priority>0.9</priority><changefreq>weekly</changefreq></url>
+  <url><loc>${baseUrl}/image-compressor</loc><priority>0.9</priority><changefreq>weekly</changefreq></url>
+  <url><loc>${baseUrl}/image-editor</loc><priority>0.9</priority><changefreq>weekly</changefreq></url>
+  <url><loc>${baseUrl}/video-downloader</loc><priority>0.9</priority><changefreq>weekly</changefreq></url>
+  <url><loc>${baseUrl}/converter</loc><priority>0.8</priority><changefreq>weekly</changefreq></url>
+  <url><loc>${baseUrl}/pricing</loc><priority>0.7</priority><changefreq>monthly</changefreq></url>
+  <url><loc>${baseUrl}/faq</loc><priority>0.7</priority><changefreq>monthly</changefreq></url>
+</urlset>`;
+    res.type('application/xml').send(xml);
+  });
+
+  // Clean API error handler (handles oversized uploads / malformed JSON without exposing internals)
+  app.use('/api', (err: any, _req: Request, res: Response, _next: NextFunction) => {
+    if (err?.type === 'entity.too.large' || err?.status === 413) {
+      res.status(413).json({
+        error: 'Uploaded payload exceeds the maximum server limit. Please use a smaller file.',
+      });
+      return;
+    }
+    if (err?.type === 'entity.parse.failed' || err?.status === 400) {
+      res.status(400).json({ error: 'Invalid request payload.' });
+      return;
+    }
+    res.status(err?.status || 500).json({
+      error: err?.message || 'An unexpected server error occurred.',
+    });
+  });
+
+  // ============================================================================
+  // 6. VITE MIDDLEWARE (DEVELOPMENT) OR STATIC/API FALLBACK (PRODUCTION)
+  // ============================================================================
+  if (!IS_PRODUCTION) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    const distIndexPath = path.join(distPath, 'index.html');
+    if (fs.existsSync(distIndexPath)) {
+      app.use(express.static(distPath));
+      app.get('*all', (req: Request, res: Response) => {
+        if (req.path.startsWith('/api/')) {
+          res.status(404).json({ error: 'API route not found.' });
+          return;
+        }
+        res.sendFile(distIndexPath);
+      });
+    } else {
+      app.get('/', (_req: Request, res: Response) => {
+        res.status(200).json({
+          status: 'ok',
+          service: 'vidoclip-backend',
+          health: '/health',
+        });
+      });
+      app.use('/api', (_req: Request, res: Response) => {
+        res.status(404).json({ error: 'API route not found.' });
+      });
+      app.use((_req: Request, res: Response) => {
+        res.status(404).json({
+          error: 'Endpoint not found. Vidoclip frontend is hosted separately.',
+        });
+      });
+    }
+  }
+
+  const httpServer = app.listen(PORT, HOST, () => {
+    console.log(`Vidoclip backend running on http://${HOST}:${PORT}`);
+  });
+
+  let isShuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[Shutdown] Received ${signal}. Closing Vidoclip backend gracefully...`);
+    stopMediaDownloaderTimers();
+    sessionStore.stop();
+    httpServer.close((err) => {
+      if (err) {
+        console.error('[Shutdown] Error closing HTTP server:', err.message);
+        process.exit(1);
+      }
+      console.log('[Shutdown] HTTP server closed cleanly.');
+      process.exit(0);
+    });
+    setTimeout(() => {
+      console.warn('[Shutdown] Forcing exit after 10s drain timeout.');
+      process.exit(1);
+    }, 10_000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('unhandledRejection', (reason) => {
+    console.error(
+      '[Server] Unhandled promise rejection:',
+      reason instanceof Error ? reason.message : String(reason)
+    );
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err instanceof Error ? err.message : err);
+  process.exit(1);
+});

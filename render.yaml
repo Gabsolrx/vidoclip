@@ -1,0 +1,43 @@
+services:
+  - type: web
+    name: vidoclip-backend
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build:backend
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: FRONTEND_URL
+        sync: false
+      - key: ADDITIONAL_ALLOWED_ORIGINS
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: SESSION_COOKIE_SAMESITE
+        sync: false
+      - key: SESSION_COOKIE_DOMAIN
+        sync: false
+      - key: ADMIN_PASSCODE
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      - key: HF_TOKEN
+        sync: false
+      - key: POLLINATIONS_API_KEY
+        sync: false
+      - key: REMBG_SERVICE_URL
+        sync: false
+      - key: YOUTUBE_API_KEY
+        sync: false
+      - key: YOUTUBE_COOKIES
+        sync: false
