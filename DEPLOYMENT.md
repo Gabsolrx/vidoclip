@@ -59,7 +59,7 @@ You can either click **New -> Blueprint** in Render (it automatically reads `ren
    - **Root Directory**: leave empty (`.`)
    - **Build Command**:
      ```bash
-     npm install --include=dev && npm run build:backend
+     npm install --include=dev --legacy-peer-deps && npm run build:backend
      ```
    - **Start Command**:
      ```bash

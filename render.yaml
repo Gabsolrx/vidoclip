@@ -3,12 +3,14 @@ services:
     name: vidoclip-backend
     runtime: node
     plan: free
-    buildCommand: npm install --include=dev && npm run build:backend
+    buildCommand: npm install --include=dev --legacy-peer-deps && npm run build:backend
     startCommand: npm start
     healthCheckPath: /health
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: "22"
       - key: FRONTEND_URL
         sync: false
       - key: ADDITIONAL_ALLOWED_ORIGINS
