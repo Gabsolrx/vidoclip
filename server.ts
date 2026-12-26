@@ -68,11 +68,13 @@ import {
   connectDatabaseSchemaWithWebsite,
   getPlatformLimits,
   updatePlatformLimits,
-  verifyAdminPasscode,
+  verifyAdminCredentials,
   updateAdminPasscode,
   isCustomAdminPasscodeSet,
   needsAdminSetup,
+  needsAdminUsernameSetup,
   setupInitialAdminPasscode,
+  getEffectiveAdminUsername,
 } from './src/server/supabaseStore';
 
 // App Configuration & Environment Limits
@@ -243,6 +245,7 @@ const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 interface SessionPayload {
   role: 'admin' | 'user';
   sub: string;
+  username?: string;
   exp: number;
 }
 
@@ -253,7 +256,12 @@ function getActiveAdminFromSession(req: Request): SessionPayload | null {
     delete req.session.admin;
     return null;
   }
-  return { role: 'admin', sub: 'admin', exp: adminSess.expiresAt };
+  return {
+    role: 'admin',
+    sub: 'admin',
+    ...(adminSess.username ? { username: adminSess.username } : {}),
+    exp: adminSess.expiresAt,
+  };
 }
 
 function getActiveUserFromSession(req: Request): SessionPayload | null {
@@ -906,7 +914,12 @@ async function startServer() {
     res.json({
       authenticated: Boolean(activeUser || activeAdminCtx),
       user: activeUser || null,
-      admin: { authenticated: Boolean(activeAdminCtx) },
+      admin: activeAdminCtx
+        ? {
+            authenticated: true,
+            username: activeAdminCtx.username || getEffectiveAdminUsername() || undefined,
+          }
+        : { authenticated: false },
       csrfToken,
     });
   });
@@ -937,6 +950,9 @@ async function startServer() {
         pollinationsConfigured: isPollinationsConfigured(),
         isCustomAdminPasscode: isCustomAdminPasscodeSet(),
         needsAdminSetup: needsAdminSetup(),
+        needsAdminUsernameSetup: needsAdminUsernameSetup(),
+        isEnvAdminUsernameLocked: Boolean((process.env.ADMIN_USERNAME || '').trim()),
+        isEnvAdminPasscodeLocked: Boolean((process.env.ADMIN_PASSCODE || '').trim()),
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load platform config' });
@@ -945,15 +961,18 @@ async function startServer() {
 
   app.post('/api/admin/setup', authRateLimiter, async (req: Request, res: Response) => {
     try {
-      if (!needsAdminSetup()) {
+      if (!needsAdminSetup() && !needsAdminUsernameSetup()) {
         res.status(409).json({
           success: false,
-          error: 'Administrator password has already been configured. Please sign in.',
+          error: 'Administrator credentials are already configured. Please sign in.',
         });
         return;
       }
-      const { passcode } = req.body || {};
-      const result = setupInitialAdminPasscode(typeof passcode === 'string' ? passcode : '');
+      const { username, passcode } = req.body || {};
+      const result = setupInitialAdminPasscode(
+        typeof passcode === 'string' ? passcode : '',
+        typeof username === 'string' ? username : ''
+      );
       if (!result.success) {
         res.status(400).json({
           success: false,
@@ -962,10 +981,12 @@ async function startServer() {
         return;
       }
       await syncPlatformSettingsToSupabase();
+      const effectiveUsername = result.username || getEffectiveAdminUsername() || undefined;
       const csrfToken = await regenerateAndSaveSession(req, (nextSess) => {
         nextSess.admin = {
           authenticated: true,
           sub: 'admin',
+          ...(effectiveUsername ? { username: effectiveUsername } : {}),
           authenticatedAt: Date.now(),
           expiresAt: Date.now() + ADMIN_SESSION_TTL_MS,
         };
@@ -973,12 +994,14 @@ async function startServer() {
       res.json({
         success: true,
         authenticated: true,
+        username: effectiveUsername,
         csrfToken,
         isCustomAdminPasscode: true,
         needsAdminSetup: false,
+        needsAdminUsernameSetup: false,
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to set up admin password' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to set up admin credentials' });
     }
   });
 
@@ -988,35 +1011,52 @@ async function startServer() {
         res.status(403).json({
           authenticated: false,
           needsAdminSetup: true,
-          error: 'Administrator password has not been configured yet. Complete initial setup first.',
+          error: 'Administrator credentials have not been configured yet. Complete initial setup first.',
         });
         return;
       }
-      const { passcode } = req.body || {};
-      const valid = verifyAdminPasscode(typeof passcode === 'string' ? passcode : '');
+      if (needsAdminUsernameSetup()) {
+        res.status(403).json({
+          authenticated: false,
+          needsAdminUsernameSetup: true,
+          error: 'Administrator username has not been configured yet. Register your username first.',
+        });
+        return;
+      }
+      const { username, passcode } = req.body || {};
+      const cleanUsername = typeof username === 'string' ? username.trim() : '';
+      const cleanPasscode = typeof passcode === 'string' ? passcode : '';
+      const valid = verifyAdminCredentials({
+        username: cleanUsername,
+        passcode: cleanPasscode,
+      });
       if (!valid) {
         res.status(401).json({
           authenticated: false,
-          error: 'Invalid administrator password.',
+          error: 'Invalid administrator username or password.',
         });
         return;
       }
+      const effectiveUsername = getEffectiveAdminUsername() || cleanUsername;
       const csrfToken = await regenerateAndSaveSession(req, (nextSess) => {
         nextSess.admin = {
           authenticated: true,
           sub: 'admin',
+          username: effectiveUsername,
           authenticatedAt: Date.now(),
           expiresAt: Date.now() + ADMIN_SESSION_TTL_MS,
         };
       });
       res.json({
         authenticated: true,
+        username: effectiveUsername,
         csrfToken,
         isCustomAdminPasscode: isCustomAdminPasscodeSet(),
         needsAdminSetup: false,
+        needsAdminUsernameSetup: false,
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to verify admin password' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to verify administrator credentials' });
     }
   });
 
@@ -1034,10 +1074,11 @@ async function startServer() {
 
   app.post('/api/admin/password', requireAdminAuth, async (req: Request, res: Response) => {
     try {
-      const { currentPasscode, newPasscode } = req.body || {};
+      const { currentPasscode, newPasscode, newUsername } = req.body || {};
       const result = updateAdminPasscode({
         currentPasscode: typeof currentPasscode === 'string' ? currentPasscode : undefined,
-        newPasscode: typeof newPasscode === 'string' ? newPasscode : '',
+        newPasscode: typeof newPasscode === 'string' ? newPasscode : undefined,
+        newUsername: typeof newUsername === 'string' ? newUsername : undefined,
       });
       if (!result.success) {
         res.status(400).json({
@@ -1047,10 +1088,12 @@ async function startServer() {
         return;
       }
       const syncedToSupabase = await syncPlatformSettingsToSupabase();
+      const effectiveUsername = result.username || getEffectiveAdminUsername() || undefined;
       const csrfToken = await regenerateAndSaveSession(req, (nextSess) => {
         nextSess.admin = {
           authenticated: true,
           sub: 'admin',
+          ...(effectiveUsername ? { username: effectiveUsername } : {}),
           authenticatedAt: Date.now(),
           expiresAt: Date.now() + ADMIN_SESSION_TTL_MS,
         };
@@ -1058,12 +1101,13 @@ async function startServer() {
       res.json({
         success: true,
         message: result.message,
+        username: effectiveUsername,
         csrfToken,
         syncedToSupabase,
         isCustomAdminPasscode: result.isCustomPasscode,
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update admin password' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update admin credentials' });
     }
   });
 
@@ -1096,6 +1140,9 @@ async function startServer() {
       const sbSummary = getSupabaseStatusSummary();
       res.json({
         ...adminData,
+        adminUsername: getEffectiveAdminUsername(),
+        isEnvAdminUsernameLocked: Boolean((process.env.ADMIN_USERNAME || '').trim()),
+        isEnvAdminPasscodeLocked: Boolean((process.env.ADMIN_PASSCODE || '').trim()),
         supabaseStatus: {
           ...sbSummary,
           youtubeCookiesConfigured: hasYouTubeCookiesConfigured(),

@@ -47,8 +47,47 @@ const AppContext = createContext<AppContextType | undefined>(undefined);
 const LOCAL_STORAGE_JOBS_KEY = 'vidoclip_recent_jobs';
 const LOCAL_STORAGE_PREFS_KEY = 'vidoclip_user_prefs';
 
+const VALID_TOOL_IDS: ToolId[] = [
+  'home',
+  'all-tools',
+  'projects',
+  'video-downloader',
+  'video-compressor',
+  'image-editor',
+  'image-compressor',
+  'converter',
+  'media-converter',
+  'social-resizer',
+  'ai-image-studio',
+  'ai-image-editor',
+  'ai-video-creator',
+  'ai-writer-audio',
+  'bg-remover',
+  'auth',
+  'pricing',
+  'faq',
+  'about',
+  'contact',
+  'privacy',
+  'terms',
+  'copyright',
+  'dmca',
+  'admin',
+];
+
+function getToolFromLocation(): ToolId {
+  if (typeof window === 'undefined') return 'home';
+  const cleanPath = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+  if (cleanPath === '/admin') return 'admin';
+  const hash = window.location.hash.replace('#', '') as ToolId;
+  if (VALID_TOOL_IDS.includes(hash)) return hash;
+  const pathSegment = cleanPath.replace(/^\/+/, '') as ToolId;
+  if (pathSegment && VALID_TOOL_IDS.includes(pathSegment)) return pathSegment;
+  return 'home';
+}
+
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [activeTool, setActiveTool] = useState<ToolId>('home');
+  const [activeTool, setActiveTool] = useState<ToolId>(() => getToolFromLocation());
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [isAccountModalOpen, setIsAccountModalOpen] = useState(false);
   const [freeMaxVideoUploadMB, setFreeMaxVideoUploadMB] = useState<number>(300);
@@ -199,62 +238,51 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
   };
 
-  // Sync hash routing once server session hydration finishes
+  // Sync URL path and hash routing once server session hydration finishes
   useEffect(() => {
-    const handleHash = () => {
-      const hash = window.location.hash.replace('#', '') as ToolId;
-      const validTools: ToolId[] = [
-        'home',
-        'all-tools',
-        'projects',
-        'video-downloader',
-        'video-compressor',
-        'image-editor',
-        'image-compressor',
-        'converter',
-        'media-converter',
-        'social-resizer',
-        'ai-image-studio',
-        'ai-image-editor',
-        'ai-video-creator',
-        'ai-writer-audio',
-        'bg-remover',
-        'auth',
-        'pricing',
-        'faq',
-        'about',
-        'contact',
-        'privacy',
-        'terms',
-        'copyright',
-        'dmca',
-        'admin',
-      ];
-      if (validTools.includes(hash)) {
-        if (PROTECTED_TOOLS.has(hash) && isAuthLoading) {
-          return;
+    const handleRouteChange = () => {
+      const target = getToolFromLocation();
+      if (target === 'admin') {
+        if (window.location.pathname.replace(/\/+$/, '').toLowerCase() !== '/admin') {
+          window.history.replaceState(null, '', '/admin');
         }
-        if (PROTECTED_TOOLS.has(hash) && !user) {
-          try {
-            sessionStorage.setItem('vidoclip_pending_tool', hash);
-            sessionStorage.setItem('vidoclip_auth_mode', 'signup');
-          } catch {
-            // Ignore storage errors
-          }
-          setActiveTool('auth');
-          window.location.hash = 'auth';
-          return;
-        }
-        setActiveTool(hash);
+        setActiveTool('admin');
+        return;
       }
+      if (PROTECTED_TOOLS.has(target) && isAuthLoading) {
+        return;
+      }
+      if (PROTECTED_TOOLS.has(target) && !user) {
+        try {
+          sessionStorage.setItem('vidoclip_pending_tool', target);
+          sessionStorage.setItem('vidoclip_auth_mode', 'signup');
+        } catch {
+          // Ignore storage errors
+        }
+        setActiveTool('auth');
+        window.location.hash = 'auth';
+        return;
+      }
+      setActiveTool(target);
     };
 
-    handleHash();
-    window.addEventListener('hashchange', handleHash);
-    return () => window.removeEventListener('hashchange', handleHash);
+    handleRouteChange();
+    window.addEventListener('hashchange', handleRouteChange);
+    window.addEventListener('popstate', handleRouteChange);
+    return () => {
+      window.removeEventListener('hashchange', handleRouteChange);
+      window.removeEventListener('popstate', handleRouteChange);
+    };
   }, [isAuthLoading, user]);
 
   const navigateTo = (tool: ToolId) => {
+    if (tool === 'admin') {
+      window.history.pushState(null, '', '/admin');
+      setActiveTool('admin');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
     if (PROTECTED_TOOLS.has(tool) && !user) {
       try {
         sessionStorage.setItem('vidoclip_pending_tool', tool);
@@ -267,8 +295,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'Sign Up Required',
         'First-time users must sign up for a free account before using any tool.'
       );
+      if (window.location.pathname !== '/') {
+        window.history.pushState(null, '', '/#auth');
+      } else {
+        window.location.hash = 'auth';
+      }
       setActiveTool('auth');
-      window.location.hash = 'auth';
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
@@ -278,7 +310,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     setActiveTool(tool);
-    window.location.hash = tool === 'home' ? '' : tool;
+    const nextUrl = tool === 'home' ? '/' : `/#${tool}`;
+    if (window.location.pathname !== '/') {
+      window.history.pushState(null, '', nextUrl);
+    } else {
+      window.location.hash = tool === 'home' ? '' : tool;
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 

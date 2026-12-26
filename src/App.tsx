@@ -49,6 +49,18 @@ const PROTECTED_ROUTE_IDS = new Set([
 
 const MainRouter: React.FC = () => {
   const { activeTool, user } = useApp();
+
+  if (activeTool === 'admin') {
+    return (
+      <div className="min-h-screen flex flex-col bg-[#080B16] text-[#F8FAFC] font-[Poppins,sans-serif] selection:bg-[#8B5CF6]/30 selection:text-[#22D3EE]">
+        <main className="flex-1">
+          <AdminDashboard />
+        </main>
+        <ToastContainer />
+      </div>
+    );
+  }
+
   const isProtectedWithoutAuth = PROTECTED_ROUTE_IDS.has(activeTool) && !user;
 
   return (
@@ -82,7 +94,6 @@ const MainRouter: React.FC = () => {
             {activeTool === 'terms' && <LegalPages initialTab="terms" />}
             {activeTool === 'privacy' && <LegalPages initialTab="privacy" />}
             {(activeTool === 'dmca' || activeTool === 'copyright') && <LegalPages initialTab="copyright" />}
-            {activeTool === 'admin' && <AdminDashboard />}
 
             {TOOL_PAGE_IDS.has(activeTool) && <ToolRecentJobs />}
           </>

@@ -38,6 +38,9 @@ interface ToolUsageEvent {
 interface AdminDashboardResponse {
   isDatabaseConnected?: boolean;
   isCustomAdminPasscode?: boolean;
+  adminUsername?: string | null;
+  isEnvAdminUsernameLocked?: boolean;
+  isEnvAdminPasscodeLocked?: boolean;
   supabaseConnected: boolean;
   supabaseProjectHost: string | null;
   supabaseStatus?: {
@@ -117,6 +120,7 @@ ALTER TABLE public.ai_generations
 
 CREATE TABLE IF NOT EXISTS public.platform_settings (
   id TEXT PRIMARY KEY DEFAULT 'default',
+  admin_username TEXT,
   admin_passcode_hash TEXT,
   is_custom_admin_passcode BOOLEAN NOT NULL DEFAULT FALSE,
   free_max_video_upload_mb INTEGER NOT NULL DEFAULT 300,
@@ -125,6 +129,9 @@ CREATE TABLE IF NOT EXISTS public.platform_settings (
   schema_connected_at TIMESTAMPTZ,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.platform_settings
+  ADD COLUMN IF NOT EXISTS admin_username TEXT;
 
 CREATE TABLE IF NOT EXISTS public.user_sessions (
   sid TEXT PRIMARY KEY,
@@ -205,11 +212,17 @@ export const AdminDashboard: React.FC = () => {
   const { addToast, user, freeMaxVideoUploadMB, setFreeMaxVideoUploadMB, refreshSession } = useApp();
   const [isCheckingSession, setIsCheckingSession] = useState(true);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [authenticatedAdminUsername, setAuthenticatedAdminUsername] = useState<string | null>(null);
+  const [adminUsernameInput, setAdminUsernameInput] = useState('');
   const [pinInput, setPinInput] = useState('');
   const [setupConfirmInput, setSetupConfirmInput] = useState('');
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [isCustomPasscodeActive, setIsCustomPasscodeActive] = useState(false);
   const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
+  const [needsAdminUsernameSetup, setNeedsAdminUsernameSetup] = useState(false);
+  const [isEnvAdminUsernameLocked, setIsEnvAdminUsernameLocked] = useState(false);
+  const [isEnvAdminPasscodeLocked, setIsEnvAdminPasscodeLocked] = useState(false);
   const [activeTab, setActiveTab] = useState<'overview' | 'users' | 'activity' | 'database'>('overview');
   const [data, setData] = useState<AdminDashboardResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -218,8 +231,9 @@ export const AdminDashboard: React.FC = () => {
   const [supabaseTestMessage, setSupabaseTestMessage] = useState<string | null>(null);
   const [isSavingQuotas, setIsSavingQuotas] = useState(false);
 
-  // Admin password change state
+  // Admin credential change state
   const [currentPasswordInput, setCurrentPasswordInput] = useState('');
+  const [newUsernameInput, setNewUsernameInput] = useState('');
   const [newPasswordInput, setNewPasswordInput] = useState('');
   const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
   const [showNewPassword, setShowNewPassword] = useState(false);
@@ -259,11 +273,23 @@ export const AdminDashboard: React.FC = () => {
         if (cfg && typeof cfg.needsAdminSetup === 'boolean') {
           setNeedsAdminSetup(cfg.needsAdminSetup);
         }
+        if (cfg && typeof cfg.needsAdminUsernameSetup === 'boolean') {
+          setNeedsAdminUsernameSetup(cfg.needsAdminUsernameSetup);
+        }
+        if (cfg && typeof cfg.isEnvAdminUsernameLocked === 'boolean') {
+          setIsEnvAdminUsernameLocked(cfg.isEnvAdminUsernameLocked);
+        }
+        if (cfg && typeof cfg.isEnvAdminPasscodeLocked === 'boolean') {
+          setIsEnvAdminPasscodeLocked(cfg.isEnvAdminPasscodeLocked);
+        }
         if (authStatus?.csrfToken) {
           setCsrfToken(authStatus.csrfToken);
         }
         if (authStatus?.admin?.authenticated) {
           setIsAuthenticated(true);
+          if (typeof authStatus.admin.username === 'string' && authStatus.admin.username) {
+            setAuthenticatedAdminUsername(authStatus.admin.username);
+          }
         }
       })
       .catch(() => {
@@ -297,6 +323,15 @@ export const AdminDashboard: React.FC = () => {
       setData(payload);
       if (typeof payload.isCustomAdminPasscode === 'boolean') {
         setIsCustomPasscodeActive(payload.isCustomAdminPasscode);
+      }
+      if (typeof payload.adminUsername === 'string' && payload.adminUsername) {
+        setAuthenticatedAdminUsername(payload.adminUsername);
+      }
+      if (typeof payload.isEnvAdminUsernameLocked === 'boolean') {
+        setIsEnvAdminUsernameLocked(payload.isEnvAdminUsernameLocked);
+      }
+      if (typeof payload.isEnvAdminPasscodeLocked === 'boolean') {
+        setIsEnvAdminPasscodeLocked(payload.isEnvAdminPasscodeLocked);
       }
       if (payload.limits && !silent) {
         const loadedFreeLimit = payload.limits.freeMaxVideoUploadMB || 300;
@@ -354,15 +389,35 @@ export const AdminDashboard: React.FC = () => {
 
   const handleInitialSetup = async (e: React.FormEvent) => {
     e.preventDefault();
+    const nextUsername = adminUsernameInput.trim();
     const nextPass = pinInput.trim();
     const confirmPass = setupConfirmInput.trim();
-    if (!nextPass || nextPass.length < 6) {
-      addToast('error', 'Password too short', 'Administrator password must be at least 6 characters long.');
-      return;
+
+    if (!isEnvAdminUsernameLocked) {
+      if (!nextUsername || nextUsername.length < 3 || !/^[A-Za-z0-9._@-]+$/.test(nextUsername)) {
+        addToast(
+          'error',
+          'Invalid administrator username',
+          'Username must be 3–64 characters using letters, numbers, ., _, @, or -.'
+        );
+        return;
+      }
     }
-    if (nextPass !== confirmPass) {
-      addToast('error', 'Passwords do not match', 'Please enter the same password in both fields.');
-      return;
+
+    if (needsAdminUsernameSetup) {
+      if (!nextPass) {
+        addToast('error', 'Password required', 'Enter your existing administrator password to register your username.');
+        return;
+      }
+    } else {
+      if (!nextPass || nextPass.length < 6) {
+        addToast('error', 'Password too short', 'Administrator password must be at least 6 characters long.');
+        return;
+      }
+      if (nextPass !== confirmPass) {
+        addToast('error', 'Passwords do not match', 'Please enter the same password in both fields.');
+        return;
+      }
     }
 
     setIsLoggingIn(true);
@@ -370,22 +425,33 @@ export const AdminDashboard: React.FC = () => {
       const res = await apiFetch('/api/admin/setup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: nextPass }),
+        body: JSON.stringify({
+          username: nextUsername,
+          passcode: nextPass,
+        }),
       });
       const payload = await res.json().catch(() => null);
       if (res.ok && payload?.authenticated) {
         setIsCustomPasscodeActive(true);
         setNeedsAdminSetup(false);
+        setNeedsAdminUsernameSetup(false);
+        if (typeof payload?.username === 'string' && payload.username) {
+          setAuthenticatedAdminUsername(payload.username);
+        } else if (nextUsername) {
+          setAuthenticatedAdminUsername(nextUsername);
+        }
         if (payload?.csrfToken) setCsrfToken(payload.csrfToken);
+        setAdminUsernameInput('');
         setPinInput('');
         setSetupConfirmInput('');
+        setShowLoginPassword(false);
         setIsAuthenticated(true);
-        addToast('success', 'Administrator password set', 'Admin console is now configured and unlocked.');
+        addToast('success', 'Administrator account configured', 'Admin console is now configured and unlocked.');
       } else {
-        addToast('error', 'Setup failed', payload?.error || 'Could not set initial administrator password.');
+        addToast('error', 'Setup failed', payload?.error || 'Could not configure administrator credentials.');
       }
     } catch {
-      addToast('error', 'Unable to save initial administrator password');
+      addToast('error', 'Unable to save administrator credentials');
     } finally {
       setIsLoggingIn(false);
     }
@@ -393,9 +459,14 @@ export const AdminDashboard: React.FC = () => {
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = pinInput.trim();
-    if (!cleaned) {
-      addToast('error', 'Please enter the administrator password');
+    const cleanedUsername = adminUsernameInput.trim();
+    const cleanedPasscode = pinInput.trim();
+    if (!cleanedUsername) {
+      addToast('error', 'Username required', 'Please enter your administrator username.');
+      return;
+    }
+    if (!cleanedPasscode) {
+      addToast('error', 'Password required', 'Please enter your administrator password.');
       return;
     }
 
@@ -404,7 +475,10 @@ export const AdminDashboard: React.FC = () => {
       const res = await apiFetch('/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: cleaned }),
+        body: JSON.stringify({
+          username: cleanedUsername,
+          passcode: cleanedPasscode,
+        }),
       });
       const payload = await res.json().catch(() => null);
       if (res.ok && payload?.authenticated) {
@@ -412,22 +486,33 @@ export const AdminDashboard: React.FC = () => {
           setIsCustomPasscodeActive(payload.isCustomAdminPasscode);
         }
         setNeedsAdminSetup(false);
+        setNeedsAdminUsernameSetup(false);
+        if (typeof payload?.username === 'string' && payload.username) {
+          setAuthenticatedAdminUsername(payload.username);
+        } else {
+          setAuthenticatedAdminUsername(cleanedUsername);
+        }
         if (payload?.csrfToken) setCsrfToken(payload.csrfToken);
+        setAdminUsernameInput('');
         setPinInput('');
+        setShowLoginPassword(false);
         setIsAuthenticated(true);
         addToast('success', 'Admin console unlocked');
       } else {
         if (payload?.needsAdminSetup) {
           setNeedsAdminSetup(true);
         }
+        if (payload?.needsAdminUsernameSetup) {
+          setNeedsAdminUsernameSetup(true);
+        }
         addToast(
           'error',
           'Authentication failed',
-          payload?.error || 'Please verify your administrator password and try again.'
+          payload?.error || 'Invalid administrator username or password.'
         );
       }
     } catch {
-      addToast('error', 'Unable to verify administrator password');
+      addToast('error', 'Unable to verify administrator credentials');
     } finally {
       setIsLoggingIn(false);
     }
@@ -436,20 +521,35 @@ export const AdminDashboard: React.FC = () => {
   const handleChangeAdminPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     const currentPass = currentPasswordInput.trim();
+    const nextUser = newUsernameInput.trim();
     const nextPass = newPasswordInput.trim();
     const confirmPass = confirmPasswordInput.trim();
 
     if (!currentPass) {
-      addToast('error', 'Current password required', 'Enter your current administrator password.');
+      addToast('error', 'Current password required', 'Enter your current administrator password to save changes.');
       return;
     }
-    if (!nextPass || nextPass.length < 6) {
-      addToast('error', 'Password too short', 'New password must be at least 6 characters long.');
+    if (!nextUser && !nextPass) {
+      addToast('error', 'No changes entered', 'Enter a new username, a new password, or both.');
       return;
     }
-    if (nextPass !== confirmPass) {
-      addToast('error', 'Passwords do not match', 'Please ensure both password fields match.');
+    if (nextUser && (nextUser.length < 3 || !/^[A-Za-z0-9._@-]+$/.test(nextUser))) {
+      addToast(
+        'error',
+        'Invalid username',
+        'Administrator username must be 3–64 characters using letters, numbers, ., _, @, or -.'
+      );
       return;
+    }
+    if (nextPass) {
+      if (nextPass.length < 6) {
+        addToast('error', 'Password too short', 'New password must be at least 6 characters long.');
+        return;
+      }
+      if (nextPass !== confirmPass) {
+        addToast('error', 'Passwords do not match', 'Please ensure both new password fields match.');
+        return;
+      }
     }
 
     setIsUpdatingPassword(true);
@@ -459,26 +559,31 @@ export const AdminDashboard: React.FC = () => {
         headers: getAdminHeaders(true),
         body: JSON.stringify({
           currentPasscode: currentPass,
-          newPasscode: nextPass,
+          ...(nextUser ? { newUsername: nextUser } : {}),
+          ...(nextPass ? { newPasscode: nextPass } : {}),
         }),
       });
       const payload = await res.json();
       if (!res.ok || !payload.success) {
-        addToast('error', 'Password update failed', payload.error || 'Could not update password');
+        addToast('error', 'Credential update failed', payload.error || 'Could not update credentials');
         return;
       }
 
       if (payload.csrfToken) {
         setCsrfToken(payload.csrfToken);
       }
+      if (typeof payload.username === 'string' && payload.username) {
+        setAuthenticatedAdminUsername(payload.username);
+      }
       setCurrentPasswordInput('');
+      setNewUsernameInput('');
       setNewPasswordInput('');
       setConfirmPasswordInput('');
       setIsCustomPasscodeActive(Boolean(payload.isCustomAdminPasscode));
-      addToast('success', 'Admin password updated', 'Your new admin dashboard password is now active.');
+      addToast('success', 'Admin credentials updated', 'Your updated administrator login credentials are now active.');
       await fetchDashboardData(true);
     } catch {
-      addToast('error', 'Could not update admin dashboard password');
+      addToast('error', 'Could not update admin dashboard credentials');
     } finally {
       setIsUpdatingPassword(false);
     }
@@ -491,6 +596,10 @@ export const AdminDashboard: React.FC = () => {
       // Proceed locking the UI even if network fails
     }
     setIsAuthenticated(false);
+    setAuthenticatedAdminUsername(null);
+    setAdminUsernameInput('');
+    setPinInput('');
+    setShowLoginPassword(false);
     setData(null);
     await refreshSession();
     addToast('info', 'Admin session ended', 'Admin Console has been locked and logged out.');
@@ -895,20 +1004,31 @@ export const AdminDashboard: React.FC = () => {
     <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-6 space-y-5">
       <div className="border-b border-slate-800 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h3 className="text-base font-bold text-white">Change Admin Dashboard Password</h3>
+          <h3 className="text-base font-bold text-white">Admin Account Credentials</h3>
           <p className="text-xs text-slate-400 mt-0.5">
-            Update the password required to unlock this Admin Console.
+            Update the administrator username and password required to unlock this Admin Console at <code className="text-cyan-400 font-mono">/admin</code>.
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <span className="px-2.5 py-1 rounded text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-            Admin Password Protected
+        <div className="text-xs text-slate-300 font-mono">
+          Active username:{' '}
+          <span className="text-emerald-400 font-semibold">
+            {authenticatedAdminUsername || 'Configured'}
           </span>
         </div>
       </div>
 
+      {(isEnvAdminUsernameLocked || isEnvAdminPasscodeLocked) && (
+        <div className="p-3.5 rounded-lg bg-[#080B16] border border-slate-800 text-xs text-slate-300">
+          {isEnvAdminUsernameLocked && isEnvAdminPasscodeLocked
+            ? 'ADMIN_USERNAME and ADMIN_PASSCODE are locked via backend environment secrets. Update them in your Render environment variables.'
+            : isEnvAdminUsernameLocked
+            ? 'ADMIN_USERNAME is locked via a backend environment secret. You can still update your password below.'
+            : 'ADMIN_PASSCODE is locked via a backend environment secret. You can still update your username below.'}
+        </div>
+      )}
+
       <form onSubmit={handleChangeAdminPassword} className="space-y-4">
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="space-y-1.5">
             <label className="block text-xs font-semibold text-slate-300">
               Current Password
@@ -916,26 +1036,46 @@ export const AdminDashboard: React.FC = () => {
             <input
               type="password"
               required
+              autoComplete="current-password"
               value={currentPasswordInput}
               onChange={(e) => setCurrentPasswordInput(e.target.value)}
-              placeholder="Enter current password"
+              placeholder="Verify current password"
               className="w-full px-3.5 py-2.5 rounded-lg bg-[#080B16] border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400"
             />
           </div>
 
           <div className="space-y-1.5">
             <label className="block text-xs font-semibold text-slate-300">
-              New Admin Password
+              New Username (optional)
+            </label>
+            <input
+              type="text"
+              autoComplete="username"
+              disabled={isEnvAdminUsernameLocked}
+              value={newUsernameInput}
+              onChange={(e) => setNewUsernameInput(e.target.value)}
+              placeholder={
+                isEnvAdminUsernameLocked
+                  ? 'Locked by ADMIN_USERNAME'
+                  : authenticatedAdminUsername || 'e.g. vidoclip_admin'
+              }
+              className="w-full px-3.5 py-2.5 rounded-lg bg-[#080B16] border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 disabled:opacity-50"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-semibold text-slate-300">
+              New Password (optional)
             </label>
             <div className="relative">
               <input
                 type={showNewPassword ? 'text' : 'password'}
-                required
                 minLength={6}
+                disabled={isEnvAdminPasscodeLocked}
                 value={newPasswordInput}
                 onChange={(e) => setNewPasswordInput(e.target.value)}
-                placeholder="At least 6 characters"
-                className="w-full pl-3.5 pr-12 py-2.5 rounded-lg bg-[#080B16] border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400"
+                placeholder={isEnvAdminPasscodeLocked ? 'Locked by ADMIN_PASSCODE' : 'At least 6 characters'}
+                className="w-full pl-3.5 pr-12 py-2.5 rounded-lg bg-[#080B16] border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 disabled:opacity-50"
               />
               <button
                 type="button"
@@ -953,12 +1093,12 @@ export const AdminDashboard: React.FC = () => {
             </label>
             <input
               type={showNewPassword ? 'text' : 'password'}
-              required
               minLength={6}
+              disabled={isEnvAdminPasscodeLocked || !newPasswordInput}
               value={confirmPasswordInput}
               onChange={(e) => setConfirmPasswordInput(e.target.value)}
               placeholder="Re-enter new password"
-              className="w-full px-3.5 py-2.5 rounded-lg bg-[#080B16] border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400"
+              className="w-full px-3.5 py-2.5 rounded-lg bg-[#080B16] border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 disabled:opacity-50"
             />
           </div>
         </div>
@@ -966,10 +1106,10 @@ export const AdminDashboard: React.FC = () => {
         <div className="flex justify-end">
           <button
             type="submit"
-            disabled={isUpdatingPassword}
+            disabled={isUpdatingPassword || (isEnvAdminUsernameLocked && isEnvAdminPasscodeLocked)}
             className="px-5 py-2.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold rounded-lg text-xs transition-colors cursor-pointer disabled:opacity-50"
           >
-            {isUpdatingPassword ? 'Updating Password...' : 'Update Admin Password'}
+            {isUpdatingPassword ? 'Saving Credentials...' : 'Save Admin Credentials'}
           </button>
         </div>
       </form>
@@ -978,9 +1118,9 @@ export const AdminDashboard: React.FC = () => {
 
   if (isCheckingSession) {
     return (
-      <div className="max-w-md mx-auto px-4 py-20 animate-in fade-in font-[Poppins]">
-        <div className="bg-[#0F172A] rounded-2xl p-8 border border-slate-800 text-center space-y-2">
-          <p className="text-xs font-medium text-cyan-400">vidoclip Administration</p>
+      <div className="min-h-screen bg-[#080B16] flex items-center justify-center px-4 py-12 font-[Poppins]">
+        <div className="w-full max-w-md bg-[#0F172A] rounded-2xl p-8 border border-slate-800 text-center space-y-2">
+          <p className="text-xs font-semibold text-cyan-400">Vidoclip Administration</p>
           <p className="text-sm text-slate-300">Verifying administrator session...</p>
         </div>
       </div>
@@ -988,82 +1128,163 @@ export const AdminDashboard: React.FC = () => {
   }
 
   if (!isAuthenticated) {
+    const isSetupFlow = needsAdminSetup || needsAdminUsernameSetup;
     return (
-      <div className="max-w-md mx-auto px-4 py-20 animate-in fade-in font-[Poppins]">
-        <div className="bg-[#0F172A] rounded-2xl p-8 border border-slate-800 space-y-6">
-          <div className="space-y-1.5">
-            <p className="text-xs font-medium text-cyan-400">vidoclip Administration</p>
-            <h2 className="text-2xl font-bold text-white tracking-tight">
-              {needsAdminSetup ? 'Initial Admin Setup' : 'Admin Console'}
-            </h2>
+      <div className="min-h-screen bg-[#080B16] flex items-center justify-center px-4 py-12 font-[Poppins]">
+        <div className="w-full max-w-md bg-[#0F172A] rounded-2xl p-8 border border-slate-800 space-y-6 shadow-2xl">
+          <div className="space-y-2">
+            <div className="flex items-center gap-2.5 text-cyan-400">
+              <svg className="w-5 h-5 shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24" aria-hidden="true">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+              </svg>
+              <span className="text-xs font-semibold tracking-wide">Vidoclip Administration</span>
+            </div>
+            <h1 className="text-2xl font-bold text-white tracking-tight">
+              {needsAdminUsernameSetup
+                ? 'Register Admin Username'
+                : needsAdminSetup
+                ? 'Initial Admin Setup'
+                : 'Admin Console Sign In'}
+            </h1>
             <p className="text-xs text-slate-400 leading-relaxed">
-              {needsAdminSetup
-                ? 'Set a strong administrator password (minimum 6 characters) or configure ADMIN_PASSCODE in server secrets to protect this Admin Console.'
-                : 'Enter your administrator password to manage registered users, inspect tool usage analytics, adjust upload quotas, and configure database connections.'}
+              {needsAdminUsernameSetup
+                ? 'Your administrator password is already set. Choose an administrator username and confirm with your existing password to enable username + password sign in.'
+                : needsAdminSetup
+                ? 'Create your administrator username and strong password (minimum 6 characters), or configure ADMIN_USERNAME and ADMIN_PASSCODE in server environment variables.'
+                : 'Sign in with your administrator username and password to access platform analytics, user management, upload quotas, and database controls.'}
             </p>
           </div>
 
-          {needsAdminSetup ? (
+          {isSetupFlow ? (
             <form onSubmit={handleInitialSetup} className="space-y-4">
+              {!isEnvAdminUsernameLocked ? (
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-300">
+                    Administrator Username
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={3}
+                    maxLength={64}
+                    autoComplete="username"
+                    value={adminUsernameInput}
+                    onChange={(e) => setAdminUsernameInput(e.target.value)}
+                    placeholder="Choose username (e.g. vidoclip_admin)"
+                    className="w-full px-4 py-2.5 rounded-xl border border-slate-700 bg-[#080B16] text-white placeholder-slate-500 focus:border-cyan-400 text-sm focus:outline-none"
+                  />
+                </div>
+              ) : (
+                <div className="p-3 rounded-xl bg-[#080B16] border border-slate-800 text-xs text-slate-300">
+                  Administrator username is configured via server environment (<code className="text-cyan-400 font-mono">ADMIN_USERNAME</code>).
+                </div>
+              )}
+
               <div className="space-y-1.5">
                 <label className="block text-xs font-semibold text-slate-300">
-                  Create Administrator Password
+                  {needsAdminUsernameSetup ? 'Existing Administrator Password' : 'Create Administrator Password'}
                 </label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={pinInput}
-                  onChange={(e) => setPinInput(e.target.value)}
-                  placeholder="Minimum 6 characters"
-                  className="w-full px-4 py-2.5 rounded-xl border border-slate-700 bg-[#080B16] text-white focus:border-cyan-400 text-sm focus:outline-none"
-                />
+                <div className="relative">
+                  <input
+                    type={showLoginPassword ? 'text' : 'password'}
+                    required
+                    minLength={needsAdminUsernameSetup ? 1 : 6}
+                    autoComplete={needsAdminUsernameSetup ? 'current-password' : 'new-password'}
+                    value={pinInput}
+                    onChange={(e) => setPinInput(e.target.value)}
+                    placeholder={needsAdminUsernameSetup ? 'Enter existing admin password' : 'Minimum 6 characters'}
+                    className="w-full pl-4 pr-14 py-2.5 rounded-xl border border-slate-700 bg-[#080B16] text-white placeholder-slate-500 focus:border-cyan-400 text-sm focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowLoginPassword((prev) => !prev)}
+                    className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    {showLoginPassword ? 'Hide' : 'Show'}
+                  </button>
+                </div>
               </div>
-              <div className="space-y-1.5">
-                <label className="block text-xs font-semibold text-slate-300">
-                  Confirm Administrator Password
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={setupConfirmInput}
-                  onChange={(e) => setSetupConfirmInput(e.target.value)}
-                  placeholder="Re-enter password"
-                  className="w-full px-4 py-2.5 rounded-xl border border-slate-700 bg-[#080B16] text-white focus:border-cyan-400 text-sm focus:outline-none"
-                />
-              </div>
+
+              {!needsAdminUsernameSetup && (
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-300">
+                    Confirm Administrator Password
+                  </label>
+                  <input
+                    type={showLoginPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    autoComplete="new-password"
+                    value={setupConfirmInput}
+                    onChange={(e) => setSetupConfirmInput(e.target.value)}
+                    placeholder="Re-enter password"
+                    className="w-full px-4 py-2.5 rounded-xl border border-slate-700 bg-[#080B16] text-white placeholder-slate-500 focus:border-cyan-400 text-sm focus:outline-none"
+                  />
+                </div>
+              )}
+
               <button
                 type="submit"
                 disabled={isLoggingIn}
                 className="w-full py-2.5 px-4 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold rounded-xl text-sm transition-colors cursor-pointer disabled:opacity-50"
               >
-                {isLoggingIn ? 'Configuring...' : 'Create Password & Unlock Console'}
+                {isLoggingIn
+                  ? 'Configuring...'
+                  : needsAdminUsernameSetup
+                  ? 'Save Username & Unlock Console'
+                  : 'Create Admin Account & Unlock'}
               </button>
             </form>
           ) : (
             <form onSubmit={handleLogin} className="space-y-4">
               <div className="space-y-1.5">
                 <label className="block text-xs font-semibold text-slate-300">
-                  Administrator Password
+                  Username
                 </label>
                 <input
-                  type="password"
-                  value={pinInput}
-                  onChange={(e) => setPinInput(e.target.value)}
-                  placeholder="Enter your administrator password"
-                  className="w-full px-4 py-2.5 rounded-xl border border-slate-700 bg-[#080B16] text-white focus:border-cyan-400 text-sm focus:outline-none"
+                  type="text"
+                  required
+                  autoComplete="username"
+                  value={adminUsernameInput}
+                  onChange={(e) => setAdminUsernameInput(e.target.value)}
+                  placeholder="Enter administrator username"
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-700 bg-[#080B16] text-white placeholder-slate-500 focus:border-cyan-400 text-sm focus:outline-none"
                 />
               </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-300">
+                  Password
+                </label>
+                <div className="relative">
+                  <input
+                    type={showLoginPassword ? 'text' : 'password'}
+                    required
+                    autoComplete="current-password"
+                    value={pinInput}
+                    onChange={(e) => setPinInput(e.target.value)}
+                    placeholder="Enter administrator password"
+                    className="w-full pl-4 pr-14 py-2.5 rounded-xl border border-slate-700 bg-[#080B16] text-white placeholder-slate-500 focus:border-cyan-400 text-sm focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowLoginPassword((prev) => !prev)}
+                    className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    {showLoginPassword ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+              </div>
+
               <button
                 type="submit"
                 disabled={isLoggingIn}
                 className="w-full py-2.5 px-4 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold rounded-xl text-sm transition-colors cursor-pointer disabled:opacity-50"
               >
-                {isLoggingIn ? 'Verifying...' : 'Sign In to Admin Console'}
+                {isLoggingIn ? 'Signing In...' : 'Sign In to Admin Console'}
               </button>
-              <p className="text-xs text-slate-400">
-                Protected by server-side password authentication{isCustomPasscodeActive ? ' and signed session tokens' : ''}.
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Restricted administrator portal protected by server-side credential verification{isCustomPasscodeActive ? ' and signed HTTP-only sessions' : ''}.
               </p>
             </form>
           )}
@@ -1078,8 +1299,14 @@ export const AdminDashboard: React.FC = () => {
         {/* Top Bar Contract: Breadcrumb trail on left, primary actions on right */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-slate-800">
           <div className="space-y-1">
-            <div className="flex items-center gap-2 text-xs text-slate-400">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
               <span>Admin Console</span>
+              {authenticatedAdminUsername && (
+                <>
+                  <span aria-hidden="true">/</span>
+                  <span className="text-cyan-400 font-mono">{authenticatedAdminUsername}</span>
+                </>
+              )}
               <span aria-hidden="true">/</span>
               <span className="text-slate-200 font-medium">{activeSectionLabel}</span>
               <span aria-hidden="true">·</span>

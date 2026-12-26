@@ -77,7 +77,8 @@ You can either click **New -> Blueprint** in Render (it automatically reads `ren
    | `SESSION_COOKIE_DOMAIN` | Optional custom cookie domain (leave unset for `*.onrender.com` <-> `*.vercel.app`). |
    | `FRONTEND_URL` | Temporarily leave blank or set `https://your-app.vercel.app` (we will update & redeploy in Step 5) |
    | `ADDITIONAL_ALLOWED_ORIGINS` | Optional comma-separated extra origins (e.g., Vercel preview URLs or custom domains) |
-   | `ADMIN_PASSCODE` | Optional strong admin passcode (or configure it once from the `/admin` setup screen) |
+   | `ADMIN_USERNAME` | Optional admin login username (or configure username + password together on `/admin` during initial setup) |
+   | `ADMIN_PASSCODE` | Optional strong admin password (or configure it once from the `/admin` setup screen) |
    | `SUPABASE_URL` | From Step 1 |
    | `SUPABASE_SERVICE_ROLE_KEY` | From Step 1 (`service_role` key) |
    | `SUPABASE_ANON_KEY` | From Step 1 (`anon` key) |

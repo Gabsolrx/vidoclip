@@ -16,6 +16,7 @@ declare module 'express-session' {
     admin?: {
       authenticated: boolean;
       sub: 'admin';
+      username?: string;
       authenticatedAt: number;
       expiresAt: number;
     };

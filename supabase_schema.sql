@@ -51,6 +51,7 @@ ALTER TABLE public.ai_generations
 
 CREATE TABLE IF NOT EXISTS public.platform_settings (
   id TEXT PRIMARY KEY DEFAULT 'default',
+  admin_username TEXT,
   admin_passcode_hash TEXT,
   is_custom_admin_passcode BOOLEAN NOT NULL DEFAULT FALSE,
   free_max_video_upload_mb INTEGER NOT NULL DEFAULT 300,
@@ -59,6 +60,9 @@ CREATE TABLE IF NOT EXISTS public.platform_settings (
   schema_connected_at TIMESTAMPTZ,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.platform_settings
+  ADD COLUMN IF NOT EXISTS admin_username TEXT;
 
 CREATE TABLE IF NOT EXISTS public.user_sessions (
   sid TEXT PRIMARY KEY,

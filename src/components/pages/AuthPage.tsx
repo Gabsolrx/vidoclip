@@ -314,13 +314,6 @@ export const AuthPage: React.FC = () => {
               </button>
 
               <button
-                onClick={() => navigateTo('admin')}
-                className="w-full py-3 rounded-xl font-semibold text-xs sm:text-sm text-cyan-300 bg-[#0E1425] hover:bg-slate-800 border border-cyan-500/30 transition"
-              >
-                Open Admin Dashboard
-              </button>
-
-              <button
                 onClick={handleSignOut}
                 className="w-full py-3 rounded-xl font-semibold text-xs text-rose-400 hover:text-white hover:bg-rose-950/40 border border-rose-900/40 transition"
               >

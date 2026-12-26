@@ -72,6 +72,7 @@ interface PersistedAdminData {
   >;
   schemaConnectedAt?: string | null;
   isDatabaseConnected?: boolean;
+  adminUsername?: string;
   adminPasscode?: string;
   adminPasscodeHash?: string;
   isCustomAdminPasscode?: boolean;
@@ -346,6 +347,7 @@ export async function syncPlatformSettingsToSupabase(): Promise<boolean> {
     const { error } = await supabase.from('platform_settings').upsert(
       {
         id: 'default',
+        admin_username: storeCache.adminUsername || null,
         admin_passcode_hash: storeCache.adminPasscodeHash || null,
         is_custom_admin_passcode: Boolean(storeCache.isCustomAdminPasscode),
         free_max_video_upload_mb: limits.freeMaxVideoUploadMB,
@@ -376,6 +378,11 @@ export async function hydrateFromSupabase(): Promise<boolean> {
 
     if (!settingsErr && settingsRow) {
       anySuccess = true;
+      if (settingsRow.admin_username && !storeCache.adminUsername) {
+        storeCache.adminUsername = String(settingsRow.admin_username).trim();
+      } else if (!settingsRow.admin_username && storeCache.adminUsername) {
+        void syncPlatformSettingsToSupabase();
+      }
       if (settingsRow.is_custom_admin_passcode && settingsRow.admin_passcode_hash) {
         if (!storeCache.isCustomAdminPasscode || !storeCache.adminPasscodeHash) {
           storeCache.adminPasscodeHash = String(settingsRow.admin_passcode_hash);
@@ -908,6 +915,7 @@ export async function clearAllUsageEvents(): Promise<void> {
 export async function resetAllAdminData(): Promise<void> {
   const emails = storeCache.users.map((u) => u.email);
   const currentPassHash = storeCache.adminPasscodeHash;
+  const currentUsername = storeCache.adminUsername;
   const currentCustomFlag = Boolean(storeCache.isCustomAdminPasscode);
   const currentLimits = storeCache.limits || {
     freeMaxVideoUploadMB: 300,
@@ -918,6 +926,7 @@ export async function resetAllAdminData(): Promise<void> {
 
   storeCache = {
     ...createInitialStore(),
+    ...(currentUsername ? { adminUsername: currentUsername } : {}),
     ...(currentPassHash ? { adminPasscodeHash: currentPassHash } : {}),
     isCustomAdminPasscode: currentCustomFlag,
     limits: currentLimits,
@@ -949,9 +958,27 @@ const DISALLOWED_ADMIN_PASSCODES = new Set([
   '12345678',
 ]);
 
+function resolveEnvAdminUsername(): string {
+  return (process.env.ADMIN_USERNAME || '').trim();
+}
+
+function resolveEnvAdminPasscode(): string {
+  return (process.env.ADMIN_PASSCODE || '').trim();
+}
+
+function isValidAdminUsername(username: string): boolean {
+  const clean = (username || '').trim();
+  return clean.length >= 3 && clean.length <= 64 && /^[A-Za-z0-9._@-]+$/.test(clean);
+}
+
+export function getEffectiveAdminUsername(): string | null {
+  const envUser = resolveEnvAdminUsername();
+  if (envUser) return envUser;
+  return storeCache.adminUsername ? storeCache.adminUsername.trim() : null;
+}
+
 export function isCustomAdminPasscodeSet(): boolean {
-  const envPass = (process.env.ADMIN_PASSCODE || '').trim();
-  if (envPass) return true;
+  if (resolveEnvAdminPasscode()) return true;
   return Boolean(storeCache.isCustomAdminPasscode && storeCache.adminPasscodeHash);
 }
 
@@ -959,17 +986,90 @@ export function needsAdminSetup(): boolean {
   return !isCustomAdminPasscodeSet();
 }
 
+export function needsAdminUsernameSetup(): boolean {
+  return isCustomAdminPasscodeSet() && !getEffectiveAdminUsername();
+}
+
+export function verifyAdminPasscode(inputPasscode: string): boolean {
+  const cleaned = (inputPasscode || '').trim();
+  if (!cleaned) return false;
+
+  const envPass = resolveEnvAdminPasscode();
+  if (envPass) {
+    return constantTimeCompare(cleaned, envPass);
+  }
+
+  if (storeCache.isCustomAdminPasscode && storeCache.adminPasscodeHash) {
+    return verifySecretHash(cleaned, storeCache.adminPasscodeHash);
+  }
+
+  return false;
+}
+
+export function verifyAdminCredentials(params: {
+  username?: string;
+  passcode?: string;
+}): boolean {
+  const cleanUser = (params.username || '').trim().toLowerCase();
+  const cleanPass = (params.passcode || '').trim();
+  const expectedUser = (getEffectiveAdminUsername() || '').trim().toLowerCase();
+  if (!cleanUser || !cleanPass || !expectedUser) {
+    return false;
+  }
+  const userMatch = constantTimeCompare(cleanUser, expectedUser);
+  const passMatch = verifyAdminPasscode(cleanPass);
+  return userMatch && passMatch;
+}
+
 export function setupInitialAdminPasscode(
-  newPasscode: string
-): { success: boolean; message: string; isCustomPasscode: boolean } {
+  newPasscode: string,
+  newUsername?: string
+): { success: boolean; message: string; isCustomPasscode: boolean; username?: string } {
+  const cleanUser = (newUsername || '').trim();
+  const nextPass = (newPasscode || '').trim();
+
+  if (needsAdminUsernameSetup()) {
+    if (!isValidAdminUsername(cleanUser)) {
+      return {
+        success: false,
+        message: 'Administrator username must be 3–64 characters (letters, numbers, ., _, @, or -).',
+        isCustomPasscode: true,
+      };
+    }
+    if (!nextPass || !verifyAdminPasscode(nextPass)) {
+      return {
+        success: false,
+        message: 'Enter your existing administrator password to register your admin username.',
+        isCustomPasscode: true,
+      };
+    }
+    storeCache.adminUsername = cleanUser;
+    saveLocalStore(storeCache);
+    void syncPlatformSettingsToSupabase();
+    return {
+      success: true,
+      message: 'Administrator username configured successfully.',
+      isCustomPasscode: true,
+      username: cleanUser,
+    };
+  }
+
   if (!needsAdminSetup()) {
     return {
       success: false,
-      message: 'Administrator password is already configured. Please sign in.',
+      message: 'Administrator credentials are already configured. Please sign in.',
       isCustomPasscode: true,
     };
   }
-  const nextPass = (newPasscode || '').trim();
+
+  if (!resolveEnvAdminUsername() && !isValidAdminUsername(cleanUser)) {
+    return {
+      success: false,
+      message: 'Administrator username must be 3–64 characters (letters, numbers, ., _, @, or -).',
+      isCustomPasscode: false,
+    };
+  }
+
   if (!nextPass || nextPass.length < 6) {
     return {
       success: false,
@@ -985,6 +1085,9 @@ export function setupInitialAdminPasscode(
     };
   }
 
+  if (!resolveEnvAdminUsername() && cleanUser) {
+    storeCache.adminUsername = cleanUser;
+  }
   storeCache.adminPasscodeHash = hashSecret(nextPass);
   storeCache.isCustomAdminPasscode = true;
   delete storeCache.adminPasscode;
@@ -993,61 +1096,23 @@ export function setupInitialAdminPasscode(
 
   return {
     success: true,
-    message: 'Administrator password configured successfully.',
+    message: 'Administrator username and password configured successfully.',
     isCustomPasscode: true,
+    username: getEffectiveAdminUsername() || cleanUser,
   };
-}
-
-export function verifyAdminPasscode(inputPasscode: string): boolean {
-  const cleaned = (inputPasscode || '').trim();
-  if (!cleaned) return false;
-
-  const envPass = (process.env.ADMIN_PASSCODE || '').trim();
-  if (envPass) {
-    return constantTimeCompare(cleaned, envPass);
-  }
-
-  if (storeCache.isCustomAdminPasscode && storeCache.adminPasscodeHash) {
-    return verifySecretHash(cleaned, storeCache.adminPasscodeHash);
-  }
-
-  return false;
 }
 
 export function updateAdminPasscode(params: {
   currentPasscode?: string;
-  newPasscode: string;
-}): { success: boolean; message: string; isCustomPasscode: boolean } {
+  newPasscode?: string;
+  newUsername?: string;
+}): { success: boolean; message: string; isCustomPasscode: boolean; username?: string | null } {
   if (needsAdminSetup()) {
     return {
       success: false,
-      message: 'Complete initial administrator setup before changing the password.',
+      message: 'Complete initial administrator setup before changing credentials.',
       isCustomPasscode: false,
-    };
-  }
-
-  const envPass = (process.env.ADMIN_PASSCODE || '').trim();
-  if (envPass) {
-    return {
-      success: false,
-      message: 'ADMIN_PASSCODE is currently locked by a server secret. Remove or update ADMIN_PASSCODE in Project Secrets to change it from the dashboard.',
-      isCustomPasscode: true,
-    };
-  }
-
-  const nextPass = (params.newPasscode || '').trim();
-  if (!nextPass || nextPass.length < 6) {
-    return {
-      success: false,
-      message: 'New password must be at least 6 characters long.',
-      isCustomPasscode: isCustomAdminPasscodeSet(),
-    };
-  }
-  if (DISALLOWED_ADMIN_PASSCODES.has(nextPass.toLowerCase())) {
-    return {
-      success: false,
-      message: 'Please choose a stronger password that is not a common default.',
-      isCustomPasscode: isCustomAdminPasscodeSet(),
+      username: getEffectiveAdminUsername(),
     };
   }
 
@@ -1057,19 +1122,86 @@ export function updateAdminPasscode(params: {
       success: false,
       message: 'Current admin password is incorrect.',
       isCustomPasscode: isCustomAdminPasscodeSet(),
+      username: getEffectiveAdminUsername(),
     };
   }
 
-  storeCache.adminPasscodeHash = hashSecret(nextPass);
-  storeCache.isCustomAdminPasscode = true;
-  delete storeCache.adminPasscode;
+  const envUser = resolveEnvAdminUsername();
+  const envPass = resolveEnvAdminPasscode();
+  const cleanNewUser = typeof params.newUsername === 'string' ? params.newUsername.trim() : '';
+  const nextPass = typeof params.newPasscode === 'string' ? params.newPasscode.trim() : '';
+
+  if (!cleanNewUser && !nextPass) {
+    return {
+      success: false,
+      message: 'Provide a new username or new password to update.',
+      isCustomPasscode: isCustomAdminPasscodeSet(),
+      username: getEffectiveAdminUsername(),
+    };
+  }
+
+  if (cleanNewUser) {
+    if (envUser) {
+      return {
+        success: false,
+        message: 'ADMIN_USERNAME is currently locked by a server secret. Update ADMIN_USERNAME in your backend environment variables.',
+        isCustomPasscode: isCustomAdminPasscodeSet(),
+        username: getEffectiveAdminUsername(),
+      };
+    }
+    if (!isValidAdminUsername(cleanNewUser)) {
+      return {
+        success: false,
+        message: 'Administrator username must be 3–64 characters (letters, numbers, ., _, @, or -).',
+        isCustomPasscode: isCustomAdminPasscodeSet(),
+        username: getEffectiveAdminUsername(),
+      };
+    }
+  }
+
+  if (nextPass) {
+    if (envPass) {
+      return {
+        success: false,
+        message: 'ADMIN_PASSCODE is currently locked by a server secret. Update ADMIN_PASSCODE in your backend environment variables.',
+        isCustomPasscode: true,
+        username: getEffectiveAdminUsername(),
+      };
+    }
+    if (nextPass.length < 6) {
+      return {
+        success: false,
+        message: 'New password must be at least 6 characters long.',
+        isCustomPasscode: isCustomAdminPasscodeSet(),
+        username: getEffectiveAdminUsername(),
+      };
+    }
+    if (DISALLOWED_ADMIN_PASSCODES.has(nextPass.toLowerCase())) {
+      return {
+        success: false,
+        message: 'Please choose a stronger password that is not a common default.',
+        isCustomPasscode: isCustomAdminPasscodeSet(),
+        username: getEffectiveAdminUsername(),
+      };
+    }
+  }
+
+  if (cleanNewUser && !envUser) {
+    storeCache.adminUsername = cleanNewUser;
+  }
+  if (nextPass && !envPass) {
+    storeCache.adminPasscodeHash = hashSecret(nextPass);
+    storeCache.isCustomAdminPasscode = true;
+    delete storeCache.adminPasscode;
+  }
   saveLocalStore(storeCache);
   void syncPlatformSettingsToSupabase();
 
   return {
     success: true,
-    message: 'Admin dashboard password has been updated.',
+    message: 'Administrator credentials have been updated.',
     isCustomPasscode: isCustomAdminPasscodeSet(),
+    username: getEffectiveAdminUsername(),
   };
 }
 
