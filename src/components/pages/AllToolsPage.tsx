@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { TOOL_CATEGORIES, TOOL_REGISTRY, ToolCategory } from '../../services/toolRegistry';
 import { ToolId } from '../../types/media';
+import { AdsterraDisplayBanner } from '../ads/AdsterraManager';
 
 export const AllToolsPage: React.FC<{ initialCategory?: ToolCategory }> = ({ initialCategory = 'all' }) => {
   const { navigateTo } = useApp();
@@ -111,6 +112,9 @@ export const AllToolsPage: React.FC<{ initialCategory?: ToolCategory }> = ({ ini
             ))}
           </div>
         </div>
+
+        {/* RESPONSIVE STANDARD DISPLAY BANNER (BELOW FILTER BAR) */}
+        <AdsterraDisplayBanner size="responsive" placement="all-tools-below-filter" />
 
         {/* Tools Results Display */}
         {filteredTools.length > 0 ? (

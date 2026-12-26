@@ -1,5 +1,7 @@
 import React from 'react';
 import { AppProvider, useApp } from './context/AppContext';
+import { AdsterraProvider } from './context/AdsterraContext';
+import { AdsterraManager } from './components/ads/AdsterraManager';
 import { Header } from './components/common/Header';
 import { Footer } from './components/common/Footer';
 import { ToastContainer } from './components/common/ToastContainer';
@@ -110,7 +112,10 @@ const MainRouter: React.FC = () => {
 export function App() {
   return (
     <AppProvider>
-      <MainRouter />
+      <AdsterraProvider>
+        <AdsterraManager />
+        <MainRouter />
+      </AdsterraProvider>
     </AppProvider>
   );
 }

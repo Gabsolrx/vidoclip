@@ -3,7 +3,7 @@ import os from 'os';
 import path from 'path';
 import session, { SessionData } from 'express-session';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import { resolveSupabaseEnv } from './supabaseStore';
+import { resolveSupabaseDetails, resolveSupabaseEnv } from './supabaseStore';
 
 declare module 'express-session' {
   interface SessionData {
@@ -122,8 +122,28 @@ export class PersistentSupabaseSessionStore extends session.Store {
     );
   }
 
+  private assertValidSupabaseConfig(): void {
+    const details = resolveSupabaseDetails();
+    if (details.hasUrl && !details.hasServiceRoleKey) {
+      throw new Error(
+        'Database configuration error: SUPABASE_SERVICE_ROLE_KEY is required when SUPABASE_URL is configured.'
+      );
+    }
+  }
+
+  private isMissingTableError(error: { code?: string; message?: string }): boolean {
+    return error.code === '42P01' || Boolean(error.message?.toLowerCase().includes('user_sessions'));
+  }
+
   get = (sid: string, callback: (err?: unknown, session?: SessionData | null) => void): void => {
     void (async () => {
+      try {
+        this.assertValidSupabaseConfig();
+      } catch (cfgErr) {
+        callback(cfgErr);
+        return;
+      }
+
       const supabase = this.getSupabase();
       if (supabase) {
         try {
@@ -148,16 +168,20 @@ export class PersistentSupabaseSessionStore extends session.Store {
             return;
           }
 
-          if (error.code === '42P01' || error.message?.toLowerCase().includes('user_sessions')) {
+          if (this.isMissingTableError(error)) {
             this.warnMissingTableOnce(error.message);
           } else {
-            console.warn('[SessionStore] Supabase read error:', error.message);
+            console.error('[SessionStore] Supabase read error:', error.message);
+            callback(new Error(`Session store read failed: ${error.message}`));
+            return;
           }
         } catch (err) {
-          console.warn(
+          console.error(
             '[SessionStore] Supabase read exception:',
             err instanceof Error ? err.message : 'Unknown error'
           );
+          callback(err instanceof Error ? err : new Error('Session store read exception'));
+          return;
         }
       }
 
@@ -178,6 +202,13 @@ export class PersistentSupabaseSessionStore extends session.Store {
 
   set = (sid: string, sess: SessionData, callback?: (err?: unknown) => void): void => {
     void (async () => {
+      try {
+        this.assertValidSupabaseConfig();
+      } catch (cfgErr) {
+        callback?.(cfgErr);
+        return;
+      }
+
       const expireMs = computeExpireMs(sess);
       const expireIso = new Date(expireMs).toISOString();
 
@@ -197,17 +228,21 @@ export class PersistentSupabaseSessionStore extends session.Store {
             { onConflict: 'sid' }
           );
           if (error) {
-            if (error.code === '42P01' || error.message?.toLowerCase().includes('user_sessions')) {
+            if (this.isMissingTableError(error)) {
               this.warnMissingTableOnce(error.message);
             } else {
-              console.warn('[SessionStore] Supabase write error:', error.message);
+              console.error('[SessionStore] Supabase write error:', error.message);
+              callback?.(new Error(`Session store write failed: ${error.message}`));
+              return;
             }
           }
         } catch (err) {
-          console.warn(
+          console.error(
             '[SessionStore] Supabase write exception:',
             err instanceof Error ? err.message : 'Unknown error'
           );
+          callback?.(err instanceof Error ? err : new Error('Session store write exception'));
+          return;
         }
       }
 
@@ -217,6 +252,13 @@ export class PersistentSupabaseSessionStore extends session.Store {
 
   destroy = (sid: string, callback?: (err?: unknown) => void): void => {
     void (async () => {
+      try {
+        this.assertValidSupabaseConfig();
+      } catch (cfgErr) {
+        callback?.(cfgErr);
+        return;
+      }
+
       delete this.diskCache[sid];
       this.persistDiskSessions();
 
@@ -224,11 +266,14 @@ export class PersistentSupabaseSessionStore extends session.Store {
       if (supabase) {
         try {
           const { error } = await supabase.from('user_sessions').delete().eq('sid', sid);
-          if (error && error.code !== '42P01') {
-            console.warn('[SessionStore] Supabase destroy error:', error.message);
+          if (error && !this.isMissingTableError(error)) {
+            console.error('[SessionStore] Supabase destroy error:', error.message);
+            callback?.(new Error(`Session store destroy failed: ${error.message}`));
+            return;
           }
-        } catch {
-          // Ignore transient delete errors
+        } catch (err) {
+          callback?.(err instanceof Error ? err : new Error('Session store destroy exception'));
+          return;
         }
       }
 
@@ -238,6 +283,13 @@ export class PersistentSupabaseSessionStore extends session.Store {
 
   touch = (sid: string, sess: SessionData, callback?: (err?: unknown) => void): void => {
     void (async () => {
+      try {
+        this.assertValidSupabaseConfig();
+      } catch (cfgErr) {
+        callback?.(cfgErr);
+        return;
+      }
+
       const expireMs = computeExpireMs(sess);
       const expireIso = new Date(expireMs).toISOString();
 
@@ -257,11 +309,14 @@ export class PersistentSupabaseSessionStore extends session.Store {
               updated_at: new Date().toISOString(),
             })
             .eq('sid', sid);
-          if (error && error.code !== '42P01') {
-            console.warn('[SessionStore] Supabase touch error:', error.message);
+          if (error && !this.isMissingTableError(error)) {
+            console.error('[SessionStore] Supabase touch error:', error.message);
+            callback?.(new Error(`Session store touch failed: ${error.message}`));
+            return;
           }
-        } catch {
-          // Ignore transient touch errors
+        } catch (err) {
+          callback?.(err instanceof Error ? err : new Error('Session store touch exception'));
+          return;
         }
       }
 

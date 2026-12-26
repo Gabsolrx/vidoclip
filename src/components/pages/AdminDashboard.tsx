@@ -1,5 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
+import { useAdsterra } from '../../context/AdsterraContext';
+import { ADSTERRA_PUBLISHER_CODES, AdsterraBannerSize } from '../../config/adsterra';
+import { AdsterraDisplayBanner, AdsterraNativeBanner } from '../ads/AdsterraManager';
 import { apiFetch, setCsrfToken } from '../../config/api';
 
 interface RegisteredUserRecord {
@@ -210,6 +213,21 @@ ON CONFLICT (id) DO NOTHING;`;
 
 export const AdminDashboard: React.FC = () => {
   const { addToast, user, freeMaxVideoUploadMB, setFreeMaxVideoUploadMB, refreshSession } = useApp();
+  const {
+    mode: adMode,
+    envDefaults: adEnvDefaults,
+    hasAdminOverrides: adHasOverrides,
+    nativeEnabled: adNativeEnabled,
+    bannerEnabled: adBannerEnabled,
+    nativeConfigured: adNativeConfigured,
+    bannerConfigured: adBannerConfigured,
+    nativeCodePresent,
+    isBannerSizeConfigured,
+    setAdminMode,
+    setNativeEnabled: setAdNativeEnabled,
+    setBannerEnabled: setAdBannerEnabled,
+    resetAdminOverrides: resetAdOverrides,
+  } = useAdsterra();
   const [isCheckingSession, setIsCheckingSession] = useState(true);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [authenticatedAdminUsername, setAuthenticatedAdminUsername] = useState<string | null>(null);
@@ -223,7 +241,8 @@ export const AdminDashboard: React.FC = () => {
   const [needsAdminUsernameSetup, setNeedsAdminUsernameSetup] = useState(false);
   const [isEnvAdminUsernameLocked, setIsEnvAdminUsernameLocked] = useState(false);
   const [isEnvAdminPasscodeLocked, setIsEnvAdminPasscodeLocked] = useState(false);
-  const [activeTab, setActiveTab] = useState<'overview' | 'users' | 'activity' | 'database'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'users' | 'activity' | 'advertising' | 'database'>('overview');
+  const [adPreviewBannerSize, setAdPreviewBannerSize] = useState<AdsterraBannerSize>('728x90');
   const [data, setData] = useState<AdminDashboardResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isConnectingSchema, setIsConnectingSchema] = useState(false);
@@ -247,6 +266,11 @@ export const AdminDashboard: React.FC = () => {
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
   const [isAddingUser, setIsAddingUser] = useState(false);
+
+  // Explicit confirmation modal for destructive bulk actions
+  const [pendingBulkAction, setPendingBulkAction] = useState<'delete-all-users' | 'reset-all-data' | null>(null);
+  const [bulkConfirmInput, setBulkConfirmInput] = useState('');
+  const [isExecutingBulkAction, setIsExecutingBulkAction] = useState(false);
 
   // Tool usage category filter
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
@@ -755,18 +779,9 @@ export const AdminDashboard: React.FC = () => {
     }
   };
 
-  const handleDeleteAllUsers = async () => {
-    try {
-      const res = await apiFetch('/api/admin/users', {
-        method: 'DELETE',
-        headers: getAdminHeaders(),
-      });
-      if (!res.ok) throw new Error('Delete all users failed');
-      addToast('info', 'All users deleted', 'Cleared all registered user records.');
-      await fetchDashboardData();
-    } catch {
-      addToast('error', 'Could not delete all users');
-    }
+  const handleDeleteAllUsers = () => {
+    setBulkConfirmInput('');
+    setPendingBulkAction('delete-all-users');
   };
 
   const handleResetSingleTool = async (toolId: string, toolName: string) => {
@@ -825,17 +840,57 @@ export const AdminDashboard: React.FC = () => {
     }
   };
 
-  const handleResetEntireDashboard = async () => {
+  const handleResetEntireDashboard = () => {
+    setBulkConfirmInput('');
+    setPendingBulkAction('reset-all-data');
+  };
+
+  const handleConfirmBulkAction = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingBulkAction) return;
+    const expectedPhrase =
+      pendingBulkAction === 'delete-all-users' ? 'DELETE_ALL_USERS' : 'RESET_ALL_DATA';
+    if (bulkConfirmInput.trim() !== expectedPhrase) {
+      addToast(
+        'error',
+        'Confirmation phrase mismatch',
+        `Type "${expectedPhrase}" exactly to confirm this irreversible action.`
+      );
+      return;
+    }
+
+    setIsExecutingBulkAction(true);
     try {
-      const res = await apiFetch('/api/admin/reset-all', {
-        method: 'POST',
-        headers: getAdminHeaders(),
-      });
-      if (!res.ok) throw new Error('Full reset failed');
-      addToast('info', 'Dashboard reset complete', 'All users, tool stats, and activity logs have been reset.');
+      if (pendingBulkAction === 'delete-all-users') {
+        const res = await apiFetch('/api/admin/users', {
+          method: 'DELETE',
+          headers: getAdminHeaders(true),
+          body: JSON.stringify({ confirm: 'DELETE_ALL_USERS' }),
+        });
+        const payload = await res.json().catch(() => null);
+        if (!res.ok) throw new Error(payload?.error || 'Delete all users failed');
+        addToast('info', 'All users deleted', 'Cleared all registered user records.');
+      } else {
+        const res = await apiFetch('/api/admin/reset-all', {
+          method: 'POST',
+          headers: getAdminHeaders(true),
+          body: JSON.stringify({ confirm: 'RESET_ALL_DATA' }),
+        });
+        const payload = await res.json().catch(() => null);
+        if (!res.ok) throw new Error(payload?.error || 'Full reset failed');
+        addToast('info', 'Dashboard reset complete', 'All users, tool stats, and activity logs have been reset.');
+      }
+      setPendingBulkAction(null);
+      setBulkConfirmInput('');
       await fetchDashboardData();
-    } catch {
-      addToast('error', 'Could not reset dashboard');
+    } catch (err) {
+      addToast(
+        'error',
+        pendingBulkAction === 'delete-all-users' ? 'Could not delete all users' : 'Could not reset dashboard',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setIsExecutingBulkAction(false);
     }
   };
 
@@ -916,6 +971,8 @@ export const AdminDashboard: React.FC = () => {
       ? 'Registered Users'
       : activeTab === 'activity'
       ? 'Activity Log'
+      : activeTab === 'advertising'
+      ? 'Advertising & Adsterra Controls'
       : 'Database, Quotas & Security';
 
   const renderUploadQuotasCard = () => (
@@ -1404,6 +1461,18 @@ export const AdminDashboard: React.FC = () => {
                 <span className="font-mono tabular-nums text-[11px]">
                   {(data?.recentUsageEvents || []).length}
                 </span>
+              </button>
+
+              <button
+                onClick={() => setActiveTab('advertising')}
+                className={`w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
+                  activeTab === 'advertising'
+                    ? 'bg-cyan-500 text-slate-950'
+                    : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
+                }`}
+              >
+                <span>Advertising & Ads</span>
+                <span className="font-mono tabular-nums text-[11px]">{adMode}</span>
               </button>
 
               <button
@@ -2006,6 +2075,266 @@ export const AdminDashboard: React.FC = () => {
               </div>
             )}
 
+            {/* VIEW 3.5: ADVERTISING & ADSTERRA MANAGEMENT */}
+            {activeTab === 'advertising' && (
+              <div className="space-y-6">
+                <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-6 space-y-6">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
+                    <div>
+                      <h2 className="text-base font-bold text-white">
+                        Adsterra Advertising Control Center
+                      </h2>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Switch between TEST MODE and LIVE MODE, toggle Native and Standard Display Banners independently, and preview approved dashboard placements.
+                      </p>
+                    </div>
+                    {adHasOverrides && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resetAdOverrides();
+                          addToast('info', 'Reset to Vercel env defaults', `Restored mode=${adEnvDefaults.mode}`);
+                        }}
+                        className="px-3.5 py-1.5 rounded-lg bg-[#080B16] hover:bg-slate-800 text-cyan-300 border border-slate-700 text-xs font-semibold cursor-pointer self-start sm:self-auto"
+                      >
+                        Reset to Env Defaults
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Mode Switch & Independent Format Toggles */}
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div className="p-4 rounded-xl bg-[#080B16] border border-slate-800 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-slate-200">Advertising Mode</span>
+                        <span
+                          className={`font-mono text-xs font-bold ${
+                            adMode === 'LIVE' ? 'text-emerald-400' : 'text-amber-300'
+                          }`}
+                        >
+                          {adMode}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAdminMode('TEST');
+                            addToast('info', 'Adsterra TEST MODE active', 'Simulated previews shown. External scripts disabled.');
+                          }}
+                          className={`py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                            adMode === 'TEST'
+                              ? 'bg-amber-400 text-slate-950'
+                              : 'bg-[#0F172A] text-slate-300 border border-slate-800 hover:text-white'
+                          }`}
+                        >
+                          TEST MODE
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAdminMode('LIVE');
+                            if (!adNativeConfigured && !adBannerConfigured) {
+                              addToast(
+                                'warning',
+                                'LIVE MODE enabled with pending codes',
+                                'Simulated ads stopped. Add Adsterra script codes and set VITE_ADSTERRA_*_CODE_CONFIGURED=true to serve live ads.'
+                              );
+                            } else {
+                              addToast('success', 'Adsterra LIVE MODE active', 'Configured publisher placements will render.');
+                            }
+                          }}
+                          className={`py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                            adMode === 'LIVE'
+                              ? 'bg-emerald-500 text-slate-950'
+                              : 'bg-[#0F172A] text-slate-300 border border-slate-800 hover:text-white'
+                          }`}
+                        >
+                          LIVE MODE
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-slate-400">
+                        Vercel build default: <code className="font-mono text-cyan-400">{adEnvDefaults.mode}</code>
+                      </p>
+                    </div>
+
+                    <div className="p-4 rounded-xl bg-[#080B16] border border-slate-800 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-slate-200">Native Banner Ads</span>
+                        <span
+                          className={`font-mono text-xs font-bold ${
+                            adNativeEnabled ? 'text-emerald-400' : 'text-slate-500'
+                          }`}
+                        >
+                          {adNativeEnabled ? 'ENABLED' : 'DISABLED'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAdNativeEnabled(!adNativeEnabled);
+                          addToast('info', `Native Banner ${!adNativeEnabled ? 'enabled' : 'disabled'}`);
+                        }}
+                        className={`w-full py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                          adNativeEnabled
+                            ? 'bg-cyan-500 hover:bg-cyan-400 text-slate-950'
+                            : 'bg-[#0F172A] hover:bg-slate-800 text-slate-300 border border-slate-700'
+                        }`}
+                      >
+                        {adNativeEnabled ? 'Disable Native Banner' : 'Enable Native Banner'}
+                      </button>
+                      <p className="text-[11px] text-slate-400">
+                        Script slot:{' '}
+                        <span className={adNativeConfigured ? 'text-emerald-400 font-semibold' : 'text-amber-300'}>
+                          {adNativeConfigured
+                            ? 'Configured'
+                            : nativeCodePresent
+                            ? 'Code Present · Env Flag Off'
+                            : 'Not Configured'}
+                        </span>
+                      </p>
+                    </div>
+
+                    <div className="p-4 rounded-xl bg-[#080B16] border border-slate-800 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-slate-200">Standard Display Banners</span>
+                        <span
+                          className={`font-mono text-xs font-bold ${
+                            adBannerEnabled ? 'text-emerald-400' : 'text-slate-500'
+                          }`}
+                        >
+                          {adBannerEnabled ? 'ENABLED' : 'DISABLED'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAdBannerEnabled(!adBannerEnabled);
+                          addToast('info', `Standard Banner ${!adBannerEnabled ? 'enabled' : 'disabled'}`);
+                        }}
+                        className={`w-full py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                          adBannerEnabled
+                            ? 'bg-cyan-500 hover:bg-cyan-400 text-slate-950'
+                            : 'bg-[#0F172A] hover:bg-slate-800 text-slate-300 border border-slate-700'
+                        }`}
+                      >
+                        {adBannerEnabled ? 'Disable Standard Banner' : 'Enable Standard Banner'}
+                      </button>
+                      <p className="text-[11px] text-slate-400">
+                        Script status:{' '}
+                        <span className={adBannerConfigured ? 'text-emerald-400 font-semibold' : 'text-amber-300'}>
+                          {adBannerConfigured ? 'Configured' : 'Not Configured'}
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Publisher Code & Env Readiness Matrix */}
+                  <div className="overflow-x-auto border border-slate-800 rounded-xl">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#080B16] text-slate-400 border-b border-slate-800">
+                        <tr>
+                          <th className="py-2.5 px-4">Ad Format / Placement</th>
+                          <th className="py-2.5 px-4">Dimensions</th>
+                          <th className="py-2.5 px-4">Toggle</th>
+                          <th className="py-2.5 px-4">Code Configured</th>
+                          <th className="py-2.5 px-4">Deployment Safety</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/80">
+                        <tr>
+                          <td className="py-2.5 px-4 font-semibold text-white">Native Banner</td>
+                          <td className="py-2.5 px-4 font-mono text-slate-300">Responsive Grid (1/page)</td>
+                          <td className="py-2.5 px-4 font-mono text-cyan-400">
+                            {adNativeEnabled ? 'ON' : 'OFF'}
+                          </td>
+                          <td className="py-2.5 px-4">
+                            <span className={adNativeConfigured ? 'text-emerald-400 font-semibold' : 'text-amber-300'}>
+                              {adNativeConfigured ? 'Configured' : 'Not Configured'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-4 text-slate-400">Home dashboard only (no forms/downloads)</td>
+                        </tr>
+                        {(Object.keys(ADSTERRA_PUBLISHER_CODES.banners) as AdsterraBannerSize[]).map((sizeKey) => {
+                          const spec = ADSTERRA_PUBLISHER_CODES.banners[sizeKey];
+                          const ready = isBannerSizeConfigured(sizeKey);
+                          return (
+                            <tr key={sizeKey}>
+                              <td className="py-2.5 px-4 font-semibold text-white">
+                                Standard Banner · {spec.label}
+                              </td>
+                              <td className="py-2.5 px-4 font-mono tabular-nums text-slate-300">
+                                {spec.width} × {spec.height}
+                              </td>
+                              <td className="py-2.5 px-4 font-mono text-cyan-400">
+                                {adBannerEnabled ? 'ON' : 'OFF'}
+                              </td>
+                              <td className="py-2.5 px-4">
+                                <span className={ready ? 'text-emerald-400 font-semibold' : 'text-amber-300'}>
+                                  {ready ? 'Configured' : 'Not Configured'}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-4 text-slate-400">{spec.placementContext}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Live / Test Placement Previews Inside Admin */}
+                <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-6 space-y-5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-4">
+                    <div>
+                      <h3 className="text-sm font-bold text-white">
+                        Placement Preview ({adMode} MODE)
+                      </h3>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Inspect Standard Display Banner sizes and Native Banner layout without leaving the Admin Console.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 bg-[#080B16] p-1 rounded-lg border border-slate-800">
+                      {(['728x90', '468x60', '320x50', '300x250'] as AdsterraBannerSize[]).map((sz) => (
+                        <button
+                          key={sz}
+                          type="button"
+                          onClick={() => setAdPreviewBannerSize(sz)}
+                          className={`px-2.5 py-1 rounded text-[11px] font-mono font-semibold cursor-pointer ${
+                            adPreviewBannerSize === sz
+                              ? 'bg-cyan-500 text-slate-950'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {sz.replace('x', '×')}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {adBannerEnabled ? (
+                    <AdsterraDisplayBanner
+                      size={adPreviewBannerSize}
+                      placement={`admin-preview-${adPreviewBannerSize}`}
+                      isAdminPreview
+                    />
+                  ) : (
+                    <div className="p-4 rounded-xl bg-[#080B16] border border-slate-800 text-xs text-slate-400 text-center">
+                      Standard Display Banner is currently disabled. Enable it above to preview {adPreviewBannerSize.replace('x', '×')}.
+                    </div>
+                  )}
+
+                  {adNativeEnabled ? (
+                    <AdsterraNativeBanner placement="admin-preview-native" isAdminPreview />
+                  ) : (
+                    <div className="p-4 rounded-xl bg-[#080B16] border border-slate-800 text-xs text-slate-400 text-center">
+                      Native Banner is currently disabled. Enable it above to preview the native grid.
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* VIEW 4: DATABASE CONNECTION, COLLAPSIBLE SQL SCHEMA & QUOTAS */}
             {activeTab === 'database' && (
               <div className="space-y-6">
@@ -2138,6 +2467,81 @@ export const AdminDashboard: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {pendingBulkAction && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bulk-confirm-title"
+        >
+          <form
+            onSubmit={handleConfirmBulkAction}
+            className="w-full max-w-md bg-[#0F172A] border border-rose-500/40 rounded-2xl p-6 space-y-4 shadow-2xl"
+          >
+            <div className="space-y-1">
+              <h3 id="bulk-confirm-title" className="text-base font-bold text-white">
+                {pendingBulkAction === 'delete-all-users'
+                  ? 'Confirm Deletion of All Registered Users'
+                  : 'Confirm Full Platform Data Reset'}
+              </h3>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                {pendingBulkAction === 'delete-all-users'
+                  ? 'This permanently removes all registered user accounts from the database and clears active user sessions.'
+                  : 'This permanently deletes all registered users, usage activity logs, and tool counters from the database.'}
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-slate-300">
+                Type{' '}
+                <span className="font-mono text-rose-300">
+                  {pendingBulkAction === 'delete-all-users' ? 'DELETE_ALL_USERS' : 'RESET_ALL_DATA'}
+                </span>{' '}
+                to confirm
+              </label>
+              <input
+                type="text"
+                autoFocus
+                required
+                value={bulkConfirmInput}
+                onChange={(e) => setBulkConfirmInput(e.target.value)}
+                placeholder={
+                  pendingBulkAction === 'delete-all-users' ? 'DELETE_ALL_USERS' : 'RESET_ALL_DATA'
+                }
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-700 bg-[#080B16] text-white placeholder-slate-500 font-mono text-xs focus:border-rose-400 focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={isExecutingBulkAction}
+                onClick={() => {
+                  setPendingBulkAction(null);
+                  setBulkConfirmInput('');
+                }}
+                className="px-4 py-2 rounded-lg bg-[#080B16] hover:bg-slate-800 text-slate-300 border border-slate-700 text-xs font-medium cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  isExecutingBulkAction ||
+                  bulkConfirmInput.trim() !==
+                    (pendingBulkAction === 'delete-all-users'
+                      ? 'DELETE_ALL_USERS'
+                      : 'RESET_ALL_DATA')
+                }
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-40"
+              >
+                {isExecutingBulkAction ? 'Processing...' : 'Confirm Permanent Action'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

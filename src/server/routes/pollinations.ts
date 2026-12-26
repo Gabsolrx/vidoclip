@@ -16,7 +16,7 @@ import {
   recordPollinationsUserUsage,
 } from '../services/pollinations';
 import {
-  listRecentAiGenerations,
+  listScopedAiGenerations,
   recordAiGeneration,
   saveOutputFileToDurableStorage,
   setActiveJobBuffer,
@@ -25,7 +25,12 @@ import { recordToolUsageEvent } from '../supabaseStore';
 
 export interface PollinationsRouterDeps {
   requireUserOrAdminAuth: (req: Request, res: Response, next: NextFunction) => void;
-  extractSession: (req: Request) => { role: 'admin' | 'user'; sub: string } | null;
+  extractSession: (
+    req: Request
+  ) =>
+    | { role: 'admin' | 'user'; sub: string }
+    | null
+    | Promise<{ role: 'admin' | 'user'; sub: string } | null>;
   rateLimiter: (req: Request, res: Response, next: NextFunction) => void;
   signOutputUrl?: (outputUrl: string | undefined, jobId: string, userId: string) => string | undefined;
 }
@@ -62,8 +67,11 @@ function sendPollinationsError(res: Response, err: unknown, fallbackMessage: str
   res.status(500).json({ error: msg, code: 'UPSTREAM_ERROR' });
 }
 
-function getCallerIdentity(req: Request, deps: PollinationsRouterDeps): { userId: string; role: 'admin' | 'user' | 'guest' } {
-  const session = deps.extractSession(req);
+async function getCallerIdentity(
+  req: Request,
+  deps: PollinationsRouterDeps
+): Promise<{ userId: string; role: 'admin' | 'user' | 'guest' }> {
+  const session = await deps.extractSession(req);
   if (session) return { userId: session.sub, role: session.role };
   return { userId: 'anonymous', role: 'guest' };
 }
@@ -99,7 +107,7 @@ export function createPollinationsRouter(deps: PollinationsRouterDeps): Router {
   // Safe configuration & usage status (admin callers also see live Pollen balance)
   router.get('/status', async (req: Request, res: Response) => {
     try {
-      const caller = getCallerIdentity(req, deps);
+      const caller = await getCallerIdentity(req, deps);
       const configured = isPollinationsConfigured();
       const usage = getPollinationsUserUsage(caller.userId);
       const payload: Record<string, unknown> = {
@@ -118,22 +126,26 @@ export function createPollinationsRouter(deps: PollinationsRouterDeps): Router {
   });
 
   // Scoped generation history (caller sees only their own records unless admin)
-  router.get('/history', deps.requireUserOrAdminAuth, (req: Request, res: Response) => {
-    const caller = getCallerIdentity(req, deps);
-    const items =
-      caller.role === 'admin'
-        ? listRecentAiGenerations(undefined, 60)
-        : listRecentAiGenerations(caller.userId, 40);
-    const signed = items.map((g) => ({
-      ...g,
-      outputUrl: deps.signOutputUrl ? deps.signOutputUrl(g.outputUrl, g.id, g.userId) : g.outputUrl,
-    }));
-    res.json({ history: signed });
+  router.get('/history', deps.requireUserOrAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const caller = await getCallerIdentity(req, deps);
+      const items =
+        caller.role === 'admin'
+          ? await listScopedAiGenerations(undefined, 60)
+          : await listScopedAiGenerations(caller.userId, 40);
+      const signed = items.map((g) => ({
+        ...g,
+        outputUrl: deps.signOutputUrl ? deps.signOutputUrl(g.outputUrl, g.id, g.userId) : g.outputUrl,
+      }));
+      res.json({ history: signed });
+    } catch (err) {
+      sendPollinationsError(res, err, 'Failed to load Pollinations generation history.');
+    }
   });
 
   // AI Text Generation & Conversational Chatbot
   router.post('/text', deps.requireUserOrAdminAuth, deps.rateLimiter, async (req: Request, res: Response) => {
-    const caller = getCallerIdentity(req, deps);
+    const caller = await getCallerIdentity(req, deps);
     try {
       const {
         prompt,
@@ -222,7 +234,7 @@ export function createPollinationsRouter(deps: PollinationsRouterDeps): Router {
 
   // AI Image Generation
   router.post('/image', deps.requireUserOrAdminAuth, deps.rateLimiter, async (req: Request, res: Response) => {
-    const caller = getCallerIdentity(req, deps);
+    const caller = await getCallerIdentity(req, deps);
     try {
       const {
         prompt,
@@ -313,7 +325,7 @@ export function createPollinationsRouter(deps: PollinationsRouterDeps): Router {
 
   // AI Image Editing (Strictly verified edit-capable models only)
   router.post('/image-edit', deps.requireUserOrAdminAuth, deps.rateLimiter, async (req: Request, res: Response) => {
-    const caller = getCallerIdentity(req, deps);
+    const caller = await getCallerIdentity(req, deps);
     try {
       const {
         imageBase64,
@@ -397,7 +409,7 @@ export function createPollinationsRouter(deps: PollinationsRouterDeps): Router {
 
   // AI Audio / Text-to-Speech Generation
   router.post('/audio', deps.requireUserOrAdminAuth, deps.rateLimiter, async (req: Request, res: Response) => {
-    const caller = getCallerIdentity(req, deps);
+    const caller = await getCallerIdentity(req, deps);
     try {
       const { text, model, voice, format = 'mp3', allowPaidProviders = false } = req.body || {};
       const cleanText = typeof text === 'string' ? text.trim() : '';
@@ -467,7 +479,7 @@ export function createPollinationsRouter(deps: PollinationsRouterDeps): Router {
 
   // AI Video Generation (Honest paid-model guard; never simulates fake videos!)
   router.post('/video', deps.requireUserOrAdminAuth, deps.rateLimiter, async (req: Request, res: Response) => {
-    const caller = getCallerIdentity(req, deps);
+    const caller = await getCallerIdentity(req, deps);
     try {
       const {
         prompt,

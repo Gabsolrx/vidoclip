@@ -182,7 +182,8 @@ export function resolveSupabaseDetails(): {
   const url = normalizedUrl.url;
   const serviceKey = isPlaceholderSecret(rawService) ? '' : rawService;
   const anonKey = isPlaceholderSecret(rawAnon) ? '' : rawAnon;
-  const key = serviceKey || anonKey;
+  // Never fall back to anonKey on the backend: RLS revokes all table access from anon.
+  const key = serviceKey;
 
   let projectHost: string | null = null;
   if (url) {
@@ -199,13 +200,24 @@ export function resolveSupabaseDetails(): {
     hasUrl: Boolean(url),
     hasServiceRoleKey: Boolean(serviceKey),
     hasAnonKey: Boolean(anonKey),
-    usingServiceRole: Boolean(serviceKey),
+    usingServiceRole: Boolean(url && serviceKey),
     projectHost,
   };
 }
 
+let loggedMissingServiceRole = false;
+
 export function resolveSupabaseEnv(): { url: string; key: string } | null {
   const details = resolveSupabaseDetails();
+  if (details.hasUrl && !details.hasServiceRoleKey) {
+    if (!loggedMissingServiceRole) {
+      loggedMissingServiceRole = true;
+      console.error(
+        '[Supabase Config Error] SUPABASE_URL is set but SUPABASE_SERVICE_ROLE_KEY is missing. Backend database access requires SUPABASE_SERVICE_ROLE_KEY.'
+      );
+    }
+    return null;
+  }
   if (!details.url || !details.key) return null;
   return { url: details.url, key: details.key };
 }
@@ -213,13 +225,30 @@ export function resolveSupabaseEnv(): { url: string; key: string } | null {
 export function getSupabaseStatusSummary() {
   const d = resolveSupabaseDetails();
   return {
-    configured: Boolean(d.url && d.key),
+    configured: Boolean(d.url && d.hasServiceRoleKey),
     hasUrl: d.hasUrl,
     hasServiceRoleKey: d.hasServiceRoleKey,
     hasAnonKey: d.hasAnonKey,
     usingServiceRole: d.usingServiceRole,
     projectHost: d.projectHost,
   };
+}
+
+export function requireConfiguredSupabaseClient(): SupabaseClient | null {
+  const details = resolveSupabaseDetails();
+  if (details.hasUrl && !details.hasServiceRoleKey) {
+    throw new Error(
+      'Database configuration error: SUPABASE_SERVICE_ROLE_KEY is required when SUPABASE_URL is configured.'
+    );
+  }
+  if (!details.url && !details.hasServiceRoleKey) {
+    return null;
+  }
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Database configuration error: Invalid SUPABASE_URL or service key.');
+  }
+  return client;
 }
 
 function getSupabaseClient(): SupabaseClient | null {
@@ -339,8 +368,49 @@ function saveLocalStore(data: PersistedAdminData): void {
 
 let storeCache: PersistedAdminData = loadLocalStore();
 
-export async function syncPlatformSettingsToSupabase(): Promise<boolean> {
-  const supabase = getSupabaseClient();
+const LEGACY_DEMO_EMAILS = new Set([
+  'daniel.adebayo@gmail.com',
+  'chidinma.creates@gmail.com',
+  'michael.mensah@outlook.com',
+]);
+const LEGACY_DEMO_DETAILS = new Set([
+  '4K MP4 video stream downloaded',
+  'Generated 9:16 AI video from prompt',
+  'Resized video to 9:16 TikTok/Reels aspect ratio',
+  'Compressed batch images to WebP',
+]);
+
+async function fetchAllRegisteredUsersFromSupabase(supabase: SupabaseClient): Promise<{
+  rows: Array<Record<string, any>>;
+  error: { message?: string } | null;
+}> {
+  const pageSize = 1000;
+  const maxPages = 20;
+  const allRows: Array<Record<string, any>> = [];
+  for (let page = 0; page < maxPages; page += 1) {
+    const from = page * pageSize;
+    const to = from + pageSize - 1;
+    const { data, error } = await supabase
+      .from('registered_users')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .range(from, to);
+    if (error) {
+      return { rows: [], error };
+    }
+    if (!Array.isArray(data) || data.length === 0) {
+      break;
+    }
+    allRows.push(...data);
+    if (data.length < pageSize) {
+      break;
+    }
+  }
+  return { rows: allRows, error: null };
+}
+
+export async function syncPlatformSettingsToSupabase(options?: { strict?: boolean }): Promise<boolean> {
+  const supabase = options?.strict ? requireConfiguredSupabaseClient() : getSupabaseClient();
   if (!supabase) return false;
   const limits = getPlatformLimits();
   try {
@@ -358,18 +428,47 @@ export async function syncPlatformSettingsToSupabase(): Promise<boolean> {
       },
       { onConflict: 'id' }
     );
-    return !error;
-  } catch {
+    if (error) {
+      console.error('[Supabase] platform_settings upsert failed:', error.message);
+      if (options?.strict) {
+        throw new Error(`Failed to persist platform settings to Supabase: ${error.message}`);
+      }
+      return false;
+    }
+    return true;
+  } catch (err) {
+    if (options?.strict) throw err;
     return false;
   }
 }
 
 export async function hydrateFromSupabase(): Promise<boolean> {
+  storeCache.users = storeCache.users.filter(
+    (u) =>
+      !LEGACY_DEMO_EMAILS.has(u.email.toLowerCase()) &&
+      !['usr-1001', 'usr-1002', 'usr-1003', 'usr-1004'].includes(u.id)
+  );
+  storeCache.usageEvents = storeCache.usageEvents.filter(
+    (e) =>
+      !LEGACY_DEMO_EMAILS.has(e.userEmail.toLowerCase()) &&
+      !(e.details && LEGACY_DEMO_DETAILS.has(e.details)) &&
+      !['evt-1', 'evt-2', 'evt-3', 'evt-4'].includes(e.id)
+  );
+
   const supabase = getSupabaseClient();
   if (!supabase) return false;
 
   let anySuccess = false;
   try {
+    await supabase
+      .from('registered_users')
+      .delete()
+      .in('email', Array.from(LEGACY_DEMO_EMAILS));
+    await supabase
+      .from('tool_usage_logs')
+      .delete()
+      .in('details', Array.from(LEGACY_DEMO_DETAILS));
+
     const { data: settingsRow, error: settingsErr } = await supabase
       .from('platform_settings')
       .select('*')
@@ -409,17 +508,14 @@ export async function hydrateFromSupabase(): Promise<boolean> {
       void syncPlatformSettingsToSupabase();
     }
 
-    const { data: sbUsers, error: usersErr } = await supabase
-      .from('registered_users')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(200);
+    const { rows: sbUsers, error: usersErr } = await fetchAllRegisteredUsersFromSupabase(supabase);
 
     if (!usersErr && Array.isArray(sbUsers)) {
       anySuccess = true;
       for (const row of sbUsers) {
         if (!row.email) continue;
         const emailLower = String(row.email).toLowerCase();
+        if (LEGACY_DEMO_EMAILS.has(emailLower)) continue;
         const existingIdx = storeCache.users.findIndex((u) => u.email.toLowerCase() === emailLower);
         const mapped: StoredUserRecord = {
           id: String(row.id || `sb-${Date.now()}`),
@@ -609,29 +705,29 @@ export async function registerOrUpdateUser(params: {
 
   saveLocalStore(storeCache);
 
+  const supabase = requireConfiguredSupabaseClient();
   let syncedToSupabase = false;
-  const supabase = getSupabaseClient();
   if (supabase) {
-    try {
-      const { error } = await supabase.from('registered_users').upsert(
-        {
-          full_name: record.fullName,
-          email: record.email,
-          plan: record.plan,
-          tools_used_count: record.toolsUsedCount,
-          last_active_at: record.lastActiveAt,
-          ...(record.passwordHash ? { password_hash: record.passwordHash } : {}),
-        },
-        { onConflict: 'email' }
-      );
-      if (!error) {
-        syncedToSupabase = true;
-      } else {
-        console.warn('Supabase registered_users upsert warning:', error.message);
+    const { error } = await supabase.from('registered_users').upsert(
+      {
+        full_name: record.fullName,
+        email: record.email,
+        plan: record.plan,
+        tools_used_count: record.toolsUsedCount,
+        last_active_at: record.lastActiveAt,
+        ...(record.passwordHash ? { password_hash: record.passwordHash } : {}),
+      },
+      { onConflict: 'email' }
+    );
+    if (error) {
+      if (existingIdx < 0) {
+        storeCache.users = storeCache.users.filter((u) => u.email.toLowerCase() !== cleanEmail);
+        saveLocalStore(storeCache);
       }
-    } catch (err) {
-      console.warn('Supabase user sync failed:', err);
+      console.error('Supabase registered_users upsert failed:', error.message);
+      throw new Error(`Failed to persist user account to database: ${error.message}`);
     }
+    syncedToSupabase = true;
   }
 
   return { user: sanitizeUser(record), syncedToSupabase, verifiedForSession };
@@ -644,33 +740,74 @@ export function getRegisteredUserByEmail(email: string): RegisteredUserRecord | 
   return found ? sanitizeUser(found) : null;
 }
 
+export async function resolveRegisteredUserByEmail(email: string): Promise<RegisteredUserRecord | null> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail) return null;
+  const cached = storeCache.users.find((u) => u.email.toLowerCase() === cleanEmail);
+  if (cached) return sanitizeUser(cached);
+
+  const supabase = requireConfiguredSupabaseClient();
+  if (!supabase) return null;
+
+  const { data: row, error } = await supabase
+    .from('registered_users')
+    .select('*')
+    .eq('email', cleanEmail)
+    .maybeSingle();
+
+  if (error) {
+    console.error('[Supabase] resolveRegisteredUserByEmail query failed:', error.message);
+    throw new Error(`Database lookup failed: ${error.message}`);
+  }
+  if (!row || !row.email) return null;
+
+  const nowIso = new Date().toISOString();
+  const hydrated: StoredUserRecord = {
+    id: String(row.id || `sb-${Date.now()}`),
+    fullName: String(row.full_name || cleanEmail.split('@')[0]),
+    email: cleanEmail,
+    plan: row.plan === 'pro' ? 'pro' : 'free',
+    toolsUsedCount: Number(row.tools_used_count || 0),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : nowIso,
+    lastActiveAt: row.last_active_at ? new Date(row.last_active_at).toISOString() : nowIso,
+    ...(row.password_hash ? { passwordHash: String(row.password_hash) } : {}),
+  };
+  storeCache.users.unshift(hydrated);
+  saveLocalStore(storeCache);
+  return sanitizeUser(hydrated);
+}
+
 export async function updateAuthenticatedUserProfile(
   email: string,
   fullName: string
 ): Promise<RegisteredUserRecord | null> {
   const cleanEmail = email.trim().toLowerCase();
   const cleanName = fullName.trim();
+  await resolveRegisteredUserByEmail(cleanEmail);
   const idx = storeCache.users.findIndex((u) => u.email.toLowerCase() === cleanEmail);
   if (idx < 0) return null;
 
+  const previous = storeCache.users[idx];
   const nowIso = new Date().toISOString();
   const updated: StoredUserRecord = {
-    ...storeCache.users[idx],
-    fullName: cleanName || storeCache.users[idx].fullName,
+    ...previous,
+    fullName: cleanName || previous.fullName,
     lastActiveAt: nowIso,
   };
   storeCache.users[idx] = updated;
   saveLocalStore(storeCache);
 
-  const supabase = getSupabaseClient();
+  const supabase = requireConfiguredSupabaseClient();
   if (supabase) {
-    try {
-      await supabase
-        .from('registered_users')
-        .update({ full_name: updated.fullName, last_active_at: nowIso })
-        .eq('email', cleanEmail);
-    } catch (err) {
-      console.warn('Supabase profile update warning:', err);
+    const { error } = await supabase
+      .from('registered_users')
+      .update({ full_name: updated.fullName, last_active_at: nowIso })
+      .eq('email', cleanEmail);
+    if (error) {
+      storeCache.users[idx] = previous;
+      saveLocalStore(storeCache);
+      console.error('Supabase profile update failed:', error.message);
+      throw new Error(`Failed to update profile in database: ${error.message}`);
     }
   }
 
@@ -766,71 +903,88 @@ export async function deleteRegisteredUser(emailOrId: string): Promise<boolean> 
   const targetUser = storeCache.users.find(
     (u) => u.id.toLowerCase() === target || u.email.toLowerCase() === target
   );
+
+  const supabase = requireConfiguredSupabaseClient();
+  if (supabase) {
+    const query = targetUser
+      ? supabase.from('registered_users').delete().eq('email', targetUser.email)
+      : target.includes('@')
+      ? supabase.from('registered_users').delete().eq('email', target)
+      : supabase.from('registered_users').delete().eq('id', target);
+    const { error } = await query;
+    if (error) {
+      console.error('Supabase user delete failed:', error.message);
+      throw new Error(`Failed to delete user from database: ${error.message}`);
+    }
+  }
+
   const beforeLen = storeCache.users.length;
   storeCache.users = storeCache.users.filter(
     (u) => u.id.toLowerCase() !== target && u.email.toLowerCase() !== target
   );
   saveLocalStore(storeCache);
 
-  const supabase = getSupabaseClient();
-  if (supabase && targetUser) {
-    try {
-      await supabase.from('registered_users').delete().eq('email', targetUser.email);
-    } catch (err) {
-      console.warn('Supabase user delete warning:', err);
-    }
-  }
-
-  return storeCache.users.length < beforeLen;
+  return storeCache.users.length < beforeLen || Boolean(supabase);
 }
 
 export async function resetUserUsageCount(emailOrId: string): Promise<boolean> {
   const target = emailOrId.trim().toLowerCase();
+  if (target.includes('@')) {
+    await resolveRegisteredUserByEmail(target);
+  }
   const idx = storeCache.users.findIndex(
     (u) => u.id.toLowerCase() === target || u.email.toLowerCase() === target
   );
   if (idx < 0) return false;
 
   const userRecord = storeCache.users[idx];
+  const supabase = requireConfiguredSupabaseClient();
+  if (supabase) {
+    const { error } = await supabase
+      .from('registered_users')
+      .update({ tools_used_count: 0 })
+      .eq('email', userRecord.email);
+    if (error) {
+      console.error('Supabase user usage reset failed:', error.message);
+      throw new Error(`Failed to reset user usage in database: ${error.message}`);
+    }
+  }
+
   storeCache.users[idx] = {
     ...userRecord,
     toolsUsedCount: 0,
   };
   saveLocalStore(storeCache);
 
-  const supabase = getSupabaseClient();
-  if (supabase) {
-    try {
-      await supabase
-        .from('registered_users')
-        .update({ tools_used_count: 0 })
-        .eq('email', userRecord.email);
-    } catch (err) {
-      console.warn('Supabase user reset warning:', err);
-    }
-  }
-
   return true;
 }
 
 export async function deleteAllRegisteredUsers(): Promise<void> {
-  const emails = storeCache.users.map((u) => u.email);
-  storeCache.users = [];
-  saveLocalStore(storeCache);
-
-  const supabase = getSupabaseClient();
-  if (supabase && emails.length > 0) {
-    try {
-      await supabase.from('registered_users').delete().in('email', emails);
-    } catch (err) {
-      console.warn('Supabase delete all users warning:', err);
+  const supabase = requireConfiguredSupabaseClient();
+  if (supabase) {
+    const { error } = await supabase.from('registered_users').delete().not('email', 'is', null);
+    if (error) {
+      console.error('Supabase delete all users failed:', error.message);
+      throw new Error(`Failed to clear registered users in database: ${error.message}`);
     }
   }
+
+  storeCache.users = [];
+  saveLocalStore(storeCache);
 }
 
 export async function resetToolUsageById(rawToolId: string): Promise<boolean> {
   const normalized = normalizeToolId(rawToolId);
   const targetToolId = normalized ? normalized.toolId : rawToolId.trim().toLowerCase();
+
+  const supabase = requireConfiguredSupabaseClient();
+  if (supabase) {
+    const { error } = await supabase.from('tool_usage_logs').delete().eq('tool_id', targetToolId);
+    if (error) {
+      console.error('Supabase reset tool usage failed:', error.message);
+      throw new Error(`Failed to reset tool usage in database: ${error.message}`);
+    }
+  }
 
   storeCache.toolCounters[targetToolId] = {
     openedCount: 0,
@@ -841,37 +995,37 @@ export async function resetToolUsageById(rawToolId: string): Promise<boolean> {
   storeCache.usageEvents = storeCache.usageEvents.filter((e) => e.toolId !== targetToolId);
   saveLocalStore(storeCache);
 
-  const supabase = getSupabaseClient();
-  if (supabase) {
-    try {
-      await supabase.from('tool_usage_logs').delete().eq('tool_id', targetToolId);
-    } catch (err) {
-      console.warn('Supabase reset tool usage warning:', err);
-    }
-  }
-
   return true;
 }
 
 export async function resetAllToolUsage(): Promise<void> {
+  const supabase = requireConfiguredSupabaseClient();
+  if (supabase) {
+    const { error } = await supabase.from('tool_usage_logs').delete().not('tool_id', 'is', null);
+    if (error) {
+      console.error('Supabase reset all tool usage failed:', error.message);
+      throw new Error(`Failed to clear tool usage logs in database: ${error.message}`);
+    }
+  }
+
   storeCache.toolCounters = {};
   storeCache.usageEvents = [];
   saveLocalStore(storeCache);
-
-  const supabase = getSupabaseClient();
-  if (supabase) {
-    try {
-      const toolIds = PLATFORM_TOOLS_CATALOG.map((t) => t.toolId);
-      await supabase.from('tool_usage_logs').delete().in('tool_id', toolIds);
-    } catch (err) {
-      console.warn('Supabase reset all tool usage warning:', err);
-    }
-  }
 }
 
 export async function deleteUsageEventById(eventId: string): Promise<boolean> {
   const target = eventId.trim();
   const found = storeCache.usageEvents.find((e) => e.id === target);
+
+  const supabase = requireConfiguredSupabaseClient();
+  if (supabase) {
+    const { error } = await supabase.from('tool_usage_logs').delete().eq('id', target);
+    if (error) {
+      console.error('Supabase delete usage event failed:', error.message);
+      throw new Error(`Failed to delete usage event in database: ${error.message}`);
+    }
+  }
+
   const beforeLen = storeCache.usageEvents.length;
   storeCache.usageEvents = storeCache.usageEvents.filter((e) => e.id !== target);
 
@@ -885,35 +1039,44 @@ export async function deleteUsageEventById(eventId: string): Promise<boolean> {
   }
   saveLocalStore(storeCache);
 
-  const supabase = getSupabaseClient();
-  if (supabase) {
-    try {
-      await supabase.from('tool_usage_logs').delete().eq('id', target);
-    } catch (err) {
-      console.warn('Supabase delete usage event warning:', err);
-    }
-  }
-
-  return storeCache.usageEvents.length < beforeLen;
+  return storeCache.usageEvents.length < beforeLen || Boolean(supabase);
 }
 
 export async function clearAllUsageEvents(): Promise<void> {
-  storeCache.usageEvents = [];
-  saveLocalStore(storeCache);
-
-  const supabase = getSupabaseClient();
+  const supabase = requireConfiguredSupabaseClient();
   if (supabase) {
-    try {
-      const toolIds = PLATFORM_TOOLS_CATALOG.map((t) => t.toolId);
-      await supabase.from('tool_usage_logs').delete().in('tool_id', toolIds);
-    } catch (err) {
-      console.warn('Supabase clear usage events warning:', err);
+    const { error } = await supabase.from('tool_usage_logs').delete().not('tool_id', 'is', null);
+    if (error) {
+      console.error('Supabase clear usage events failed:', error.message);
+      throw new Error(`Failed to clear usage events in database: ${error.message}`);
     }
   }
+
+  storeCache.usageEvents = [];
+  saveLocalStore(storeCache);
 }
 
 export async function resetAllAdminData(): Promise<void> {
-  const emails = storeCache.users.map((u) => u.email);
+  const supabase = requireConfiguredSupabaseClient();
+  if (supabase) {
+    const { error: logsErr } = await supabase
+      .from('tool_usage_logs')
+      .delete()
+      .not('tool_id', 'is', null);
+    if (logsErr) {
+      console.error('Supabase full reset (logs) failed:', logsErr.message);
+      throw new Error(`Failed to clear usage logs during full reset: ${logsErr.message}`);
+    }
+    const { error: usersErr } = await supabase
+      .from('registered_users')
+      .delete()
+      .not('email', 'is', null);
+    if (usersErr) {
+      console.error('Supabase full reset (users) failed:', usersErr.message);
+      throw new Error(`Failed to clear users during full reset: ${usersErr.message}`);
+    }
+  }
+
   const currentPassHash = storeCache.adminPasscodeHash;
   const currentUsername = storeCache.adminUsername;
   const currentCustomFlag = Boolean(storeCache.isCustomAdminPasscode);
@@ -934,19 +1097,6 @@ export async function resetAllAdminData(): Promise<void> {
     schemaConnectedAt: currentConnectedAt,
   };
   saveLocalStore(storeCache);
-
-  const supabase = getSupabaseClient();
-  if (supabase) {
-    try {
-      const toolIds = PLATFORM_TOOLS_CATALOG.map((t) => t.toolId);
-      await supabase.from('tool_usage_logs').delete().in('tool_id', toolIds);
-      if (emails.length > 0) {
-        await supabase.from('registered_users').delete().in('email', emails);
-      }
-    } catch (err) {
-      console.warn('Supabase full reset warning:', err);
-    }
-  }
 }
 
 const DISALLOWED_ADMIN_PASSCODES = new Set([
@@ -1587,6 +1737,22 @@ export async function testSupabaseConnection(): Promise<{
   }
 }
 
+export function getPublicPlatformConfigSummary(): {
+  limits: { freeMaxVideoUploadMB: number; premiumMaxVideoUploadMB: number };
+  isDatabaseConnected: boolean;
+  supabaseConnected: boolean;
+  isCustomAdminPasscode: boolean;
+} {
+  const sb = getSupabaseStatusSummary();
+  const isDb = Boolean(storeCache.isDatabaseConnected || storeCache.schemaConnectedAt || sb.configured);
+  return {
+    limits: getPlatformLimits(),
+    isDatabaseConnected: isDb,
+    supabaseConnected: Boolean(storeCache.isDatabaseConnected && sb.configured),
+    isCustomAdminPasscode: isCustomAdminPasscodeSet(),
+  };
+}
+
 export async function getAdminDashboardData(): Promise<{
   isDatabaseConnected: boolean;
   isCustomAdminPasscode: boolean;
@@ -1610,6 +1776,7 @@ export async function getAdminDashboardData(): Promise<{
   const supabase = getSupabaseClient();
   let supabaseConnected = false;
   let supabaseProjectHost: string | null = null;
+  let authoritativeUserCount: number | null = null;
 
   const env = resolveSupabaseEnv();
   if (env) {
@@ -1618,52 +1785,24 @@ export async function getAdminDashboardData(): Promise<{
     } catch {
       supabaseProjectHost = null;
     }
+  } else {
+    const details = resolveSupabaseDetails();
+    supabaseProjectHost = details.projectHost;
   }
-
-  const LEGACY_DEMO_EMAILS = new Set([
-    'daniel.adebayo@gmail.com',
-    'chidinma.creates@gmail.com',
-    'michael.mensah@outlook.com',
-  ]);
-  const LEGACY_DEMO_DETAILS = new Set([
-    '4K MP4 video stream downloaded',
-    'Generated 9:16 AI video from prompt',
-    'Resized video to 9:16 TikTok/Reels aspect ratio',
-    'Compressed batch images to WebP',
-  ]);
-
-  storeCache.users = storeCache.users.filter(
-    (u) =>
-      !LEGACY_DEMO_EMAILS.has(u.email.toLowerCase()) &&
-      !['usr-1001', 'usr-1002', 'usr-1003', 'usr-1004'].includes(u.id)
-  );
-  storeCache.usageEvents = storeCache.usageEvents.filter(
-    (e) =>
-      !LEGACY_DEMO_EMAILS.has(e.userEmail.toLowerCase()) &&
-      !(e.details && LEGACY_DEMO_DETAILS.has(e.details)) &&
-      !['evt-1', 'evt-2', 'evt-3', 'evt-4'].includes(e.id)
-  );
 
   if (supabase) {
     try {
-      await supabase
-        .from('registered_users')
-        .delete()
-        .in('email', Array.from(LEGACY_DEMO_EMAILS));
-      await supabase
-        .from('tool_usage_logs')
-        .delete()
-        .in('details', Array.from(LEGACY_DEMO_DETAILS));
-
-      const { data: sbUsers, error: sbErr } = await supabase
-        .from('registered_users')
-        .select('*')
-        .order('created_at', { ascending: false })
-        .limit(200);
+      const [{ rows: sbUsers, error: sbErr }, { count: exactCount }] = await Promise.all([
+        fetchAllRegisteredUsersFromSupabase(supabase),
+        supabase.from('registered_users').select('id', { count: 'exact', head: true }),
+      ]);
 
       if (!sbErr && Array.isArray(sbUsers)) {
         supabaseConnected = true;
         storeCache.isDatabaseConnected = true;
+        if (typeof exactCount === 'number') {
+          authoritativeUserCount = exactCount;
+        }
         for (const row of sbUsers) {
           if (!row.email) continue;
           const emailLower = String(row.email).toLowerCase();
@@ -1696,7 +1835,7 @@ export async function getAdminDashboardData(): Promise<{
         .from('tool_usage_logs')
         .select('*')
         .order('created_at', { ascending: false })
-        .limit(200);
+        .limit(500);
 
       if (!logsErr && Array.isArray(sbLogs) && sbLogs.length > 0) {
         supabaseConnected = true;
@@ -1789,7 +1928,8 @@ export async function getAdminDashboardData(): Promise<{
     recentUsageEvents: storeCache.usageEvents.slice(0, 30),
     limits: currentLimits,
     totals: {
-      totalRegisteredUsers: storeCache.users.length,
+      totalRegisteredUsers:
+        authoritativeUserCount !== null ? Math.max(authoritativeUserCount, storeCache.users.length) : storeCache.users.length,
       totalToolUses: grandTotalUses,
       totalCompletedToolJobs: grandTotalCompleted,
       mostPopularTool,

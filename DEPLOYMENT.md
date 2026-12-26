@@ -114,9 +114,14 @@ You can either click **New -> Blueprint** in Render (it automatically reads `ren
    - **Root Directory**: `./` (leave as repository root)
    - **Build Command**: `npm run build`
    - **Output Directory**: `dist`
-4. Open **Environment Variables** and add **only** this public variable:
+4. Open **Environment Variables** and add these public frontend variables:
    - **Name**: `VITE_API_URL`
-   - **Value**: `https://vidoclip-backend.onrender.com` *(your exact Render URL from Step 3, with NO trailing slash and NO `/api`)*
+     **Value**: `https://vidoclip-backend.onrender.com` *(your exact Render URL from Step 3, with NO trailing slash and NO `/api`)*
+   - **Name**: `VITE_ADSTERRA_MODE` → `TEST` *(keeps simulated ad previews active with zero external scripts until you switch to `LIVE`)*
+   - **Name**: `VITE_ADSTERRA_NATIVE_ENABLED` → `true` *(or `false` to disable Native Banner placements)*
+   - **Name**: `VITE_ADSTERRA_BANNER_ENABLED` → `true` *(or `false` to disable Standard Banner placements)*
+   - **Name**: `VITE_ADSTERRA_NATIVE_CODE_CONFIGURED` → `false` *(set to `true` only after pasting your real Adsterra Native Banner script into `src/config/adsterra.ts`)*
+   - **Name**: `VITE_ADSTERRA_BANNER_CODE_CONFIGURED` → `false` *(set to `true` only after pasting your real Adsterra Standard Display Banner scripts into `src/config/adsterra.ts`)*
    - **Environments**: Production, Preview, Development
 5. Click **Deploy**.
 6. Once deployed, copy your live Vercel URL, for example:

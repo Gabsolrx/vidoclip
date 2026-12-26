@@ -23,13 +23,13 @@ import {
 import {
   checkOutputAssetExists,
   getActiveJobBuffer,
-  getAiGenerationById,
   getCloudflareQuotaSummary,
   getDailyAiUsageSummary,
   hydrateAiHistoryFromSupabase,
   incrementDailyAiUsage,
-  listRecentAiGenerations,
+  listScopedAiGenerations,
   recordAiGeneration,
+  resolveAiGenerationById,
   resolveOutputAssetBuffer,
   saveOutputFileToDurableStorage,
   setActiveJobBuffer,
@@ -48,7 +48,7 @@ import { isPollinationsConfigured } from './src/server/services/pollinations';
 import {
   registerOrUpdateUser,
   authenticateOrFetchUser,
-  getRegisteredUserByEmail,
+  resolveRegisteredUserByEmail,
   updateAuthenticatedUserProfile,
   deleteRegisteredUser,
   resetUserUsageCount,
@@ -60,10 +60,12 @@ import {
   resetAllAdminData,
   recordToolUsageEvent,
   getAdminDashboardData,
+  getPublicPlatformConfigSummary,
   syncAllLocalUsersToSupabase,
   syncPlatformSettingsToSupabase,
   hydrateFromSupabase,
   getSupabaseStatusSummary,
+  resolveSupabaseDetails,
   testSupabaseConnection,
   connectDatabaseSchemaWithWebsite,
   getPlatformLimits,
@@ -264,10 +266,10 @@ function getActiveAdminFromSession(req: Request): SessionPayload | null {
   };
 }
 
-function getActiveUserFromSession(req: Request): SessionPayload | null {
+async function getActiveUserFromSession(req: Request): Promise<SessionPayload | null> {
   const userSess = req.session?.user;
   if (!userSess?.email) return null;
-  const registered = getRegisteredUserByEmail(userSess.email);
+  const registered = await resolveRegisteredUserByEmail(userSess.email);
   if (!registered) {
     delete req.session.user;
     return null;
@@ -282,15 +284,15 @@ function getActiveUserFromSession(req: Request): SessionPayload | null {
   return { role: 'user', sub: registered.email, exp: cookieExp };
 }
 
-function extractSessionToken(req: Request, preferredRole?: 'admin' | 'user'): SessionPayload | null {
+async function extractSessionToken(req: Request, preferredRole?: 'admin' | 'user'): Promise<SessionPayload | null> {
   if (preferredRole === 'admin') {
     const adminSess = getActiveAdminFromSession(req);
     if (adminSess) return adminSess;
   } else if (preferredRole === 'user') {
-    const userSess = getActiveUserFromSession(req);
+    const userSess = await getActiveUserFromSession(req);
     if (userSess) return userSess;
   } else {
-    const userSess = getActiveUserFromSession(req);
+    const userSess = await getActiveUserFromSession(req);
     if (userSess) return userSess;
     const adminSess = getActiveAdminFromSession(req);
     if (adminSess) return adminSess;
@@ -536,37 +538,45 @@ function appendOutputAccessUrl(
   return `${cleanBase}?access=${encodeURIComponent(access)}`;
 }
 
-function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
-  const sessionCtx = extractSessionToken(req, 'admin');
-  if (!sessionCtx || sessionCtx.role !== 'admin') {
-    res.status(401).json({ error: 'Administrator authentication required.' });
-    return;
+async function requireAdminAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const sessionCtx = await extractSessionToken(req, 'admin');
+    if (!sessionCtx || sessionCtx.role !== 'admin') {
+      res.status(401).json({ error: 'Administrator authentication required.' });
+      return;
+    }
+    (req as RequestWithSession).verifiedSession = sessionCtx;
+    next();
+  } catch (err) {
+    next(err);
   }
-  (req as RequestWithSession).verifiedSession = sessionCtx;
-  next();
 }
 
-function requireUserOrAdminAuth(req: Request, res: Response, next: NextFunction): void {
-  const sessionCtx = extractSessionToken(req);
-  if (!sessionCtx) {
-    res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
-    return;
+async function requireUserOrAdminAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const sessionCtx = await extractSessionToken(req);
+    if (!sessionCtx) {
+      res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
+      return;
+    }
+    if (sessionCtx.role === 'user' && !(await resolveRegisteredUserByEmail(sessionCtx.sub))) {
+      res.status(401).json({ error: 'Session is no longer active. Please sign in again.' });
+      return;
+    }
+    (req as RequestWithSession).verifiedSession = sessionCtx;
+    next();
+  } catch (err) {
+    next(err);
   }
-  if (sessionCtx.role === 'user' && !getRegisteredUserByEmail(sessionCtx.sub)) {
-    res.status(401).json({ error: 'Session is no longer active. Please sign in again.' });
-    return;
-  }
-  (req as RequestWithSession).verifiedSession = sessionCtx;
-  next();
 }
 
-function getAllowedVideoUploadMB(session?: SessionPayload): number {
+async function getAllowedVideoUploadMB(session?: SessionPayload): Promise<number> {
   const limits = getPlatformLimits();
   if (session?.role === 'admin') {
     return limits.premiumMaxVideoUploadMB || CONFIG.premiumMaxVideoUploadMB;
   }
   if (session?.role === 'user') {
-    const user = getRegisteredUserByEmail(session.sub);
+    const user = await resolveRegisteredUserByEmail(session.sub);
     if (user?.plan === 'pro') {
       return limits.premiumMaxVideoUploadMB || CONFIG.premiumMaxVideoUploadMB;
     }
@@ -574,17 +584,21 @@ function getAllowedVideoUploadMB(session?: SessionPayload): number {
   return limits.freeMaxVideoUploadMB || CONFIG.freeMaxVideoUploadMB;
 }
 
-function enforceVideoUploadLimitHeader(req: Request, res: Response, next: NextFunction): void {
-  const maxMB = getAllowedVideoUploadMB((req as RequestWithSession).verifiedSession);
-  const maxBytes = maxMB * 1024 * 1024;
-  const rawLength = Number(req.headers['content-length'] || 0);
-  if (Number.isFinite(rawLength) && rawLength > maxBytes) {
-    res.status(413).json({
-      error: `Uploaded video exceeds the maximum allowed limit of ${maxMB} MB for your current plan.`,
-    });
-    return;
+async function enforceVideoUploadLimitHeader(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const maxMB = await getAllowedVideoUploadMB((req as RequestWithSession).verifiedSession);
+    const maxBytes = maxMB * 1024 * 1024;
+    const rawLength = Number(req.headers['content-length'] || 0);
+    if (Number.isFinite(rawLength) && rawLength > maxBytes) {
+      res.status(413).json({
+        error: `Uploaded video exceeds the maximum allowed limit of ${maxMB} MB for your current plan.`,
+      });
+      return;
+    }
+    next();
+  } catch (err) {
+    next(err);
   }
-  next();
 }
 
 function createRateLimiter(getMaxRequests: () => number, windowMs: number, errorMessage: string) {
@@ -653,6 +667,16 @@ function logStartupEnvironmentReadiness(
   sessionStoreMode: string
 ) {
   const sbSummary = getSupabaseStatusSummary();
+  if (sbSummary.hasUrl && !sbSummary.hasServiceRoleKey) {
+    console.error(
+      '[CRITICAL CONFIG] SUPABASE_URL is set but SUPABASE_SERVICE_ROLE_KEY is missing. Backend database reads/writes cannot operate without SUPABASE_SERVICE_ROLE_KEY.'
+    );
+  }
+  if (IS_PRODUCTION && !sbSummary.configured) {
+    console.error(
+      '[CRITICAL CONFIG] Persistent Supabase database is not configured in production (set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY).'
+    );
+  }
   const missingImportant: string[] = [];
   if (!sbSummary.configured) missingImportant.push('SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY');
   if (!process.env.FRONTEND_URL?.trim() && IS_PRODUCTION) missingImportant.push('FRONTEND_URL');
@@ -668,6 +692,14 @@ function logStartupEnvironmentReadiness(
 }
 
 async function startServer() {
+  const sbDetails = resolveSupabaseDetails();
+  if (IS_PRODUCTION && sbDetails.hasUrl && !sbDetails.hasServiceRoleKey) {
+    console.error(
+      '[Startup Error] SUPABASE_URL is configured in production without SUPABASE_SERVICE_ROLE_KEY. Refusing to start with degraded database access.'
+    );
+    process.exit(1);
+  }
+
   const [sbHydrated, aiHydrated] = await Promise.all([
     hydrateFromSupabase(),
     hydrateAiHistoryFromSupabase(),
@@ -769,7 +801,7 @@ async function startServer() {
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type,Authorization,X-Requested-With,X-CSRF-Token'
+      'Content-Type,Authorization,X-Requested-With,X-CSRF-Token,X-Admin-Confirm'
     );
     res.setHeader('Access-Control-Max-Age', '86400');
 
@@ -878,6 +910,16 @@ async function startServer() {
     60_000,
     'Too many authentication attempts. Please wait one minute and try again.'
   );
+  const adminAuthRateLimiter = createRateLimiter(
+    () => 8,
+    5 * 60_000,
+    'Too many administrator login attempts. Please wait 5 minutes before trying again.'
+  );
+  const analyticsRateLimiter = createRateLimiter(
+    () => 60,
+    60_000,
+    'Too many analytics events submitted. Please slow down.'
+  );
   const aiMediaRateLimiter = createRateLimiter(
     () => CONFIG.rateLimitRequestsPerMin,
     60_000,
@@ -888,40 +930,44 @@ async function startServer() {
   // 1. SESSION AUTHENTICATION, SUPABASE USER REGISTRATION & ADMIN API
   // ============================================================================
 
-  app.get('/api/auth/me', async (req: Request, res: Response) => {
-    const activeUserCtx = getActiveUserFromSession(req);
-    const activeAdminCtx = getActiveAdminFromSession(req);
-    const activeUser = activeUserCtx ? getRegisteredUserByEmail(activeUserCtx.sub) : null;
+  app.get('/api/auth/me', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const activeUserCtx = await getActiveUserFromSession(req);
+      const activeAdminCtx = getActiveAdminFromSession(req);
+      const activeUser = activeUserCtx ? await resolveRegisteredUserByEmail(activeUserCtx.sub) : null;
 
-    if (!activeUser && !activeAdminCtx) {
+      if (!activeUser && !activeAdminCtx) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          authenticated: false,
+          user: null,
+          admin: { authenticated: false },
+        });
+        return;
+      }
+
+      const csrfToken = ensureSessionCsrfToken(req);
+      try {
+        await saveExpressSession(req);
+      } catch {
+        // Non-fatal if session store write fails transiently
+      }
+
       res.setHeader('Cache-Control', 'no-store');
       res.json({
-        authenticated: false,
-        user: null,
-        admin: { authenticated: false },
+        authenticated: Boolean(activeUser || activeAdminCtx),
+        user: activeUser || null,
+        admin: activeAdminCtx
+          ? {
+              authenticated: true,
+              username: activeAdminCtx.username || getEffectiveAdminUsername() || undefined,
+            }
+          : { authenticated: false },
+        csrfToken,
       });
-      return;
+    } catch (err) {
+      next(err);
     }
-
-    const csrfToken = ensureSessionCsrfToken(req);
-    try {
-      await saveExpressSession(req);
-    } catch {
-      // Non-fatal if session store write fails transiently
-    }
-
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({
-      authenticated: Boolean(activeUser || activeAdminCtx),
-      user: activeUser || null,
-      admin: activeAdminCtx
-        ? {
-            authenticated: true,
-            username: activeAdminCtx.username || getEffectiveAdminUsername() || undefined,
-          }
-        : { authenticated: false },
-      csrfToken,
-    });
   });
 
   const handleUserLogout = async (req: Request, res: Response) => {
@@ -934,16 +980,16 @@ async function startServer() {
 
   app.get('/api/platform/config', async (_req: Request, res: Response) => {
     try {
-      const adminData = await getAdminDashboardData();
+      const configSummary = getPublicPlatformConfigSummary();
       const sbSummary = getSupabaseStatusSummary();
       res.json({
         limits: {
           ...CONFIG,
-          ...adminData.limits,
+          ...configSummary.limits,
         },
-        isDatabaseConnected: adminData.isDatabaseConnected,
+        isDatabaseConnected: configSummary.isDatabaseConnected,
         supabaseConfigured: sbSummary.configured,
-        supabaseConnected: adminData.supabaseConnected,
+        supabaseConnected: configSummary.supabaseConnected,
         supabaseServiceRoleConfigured: sbSummary.hasServiceRoleKey,
         supabaseAnonConfigured: sbSummary.hasAnonKey,
         youtubeCookiesConfigured: hasYouTubeCookiesConfigured(),
@@ -959,7 +1005,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/setup', authRateLimiter, async (req: Request, res: Response) => {
+  app.post('/api/admin/setup', adminAuthRateLimiter, async (req: Request, res: Response) => {
     try {
       if (!needsAdminSetup() && !needsAdminUsernameSetup()) {
         res.status(409).json({
@@ -980,7 +1026,7 @@ async function startServer() {
         });
         return;
       }
-      await syncPlatformSettingsToSupabase();
+      await syncPlatformSettingsToSupabase({ strict: true });
       const effectiveUsername = result.username || getEffectiveAdminUsername() || undefined;
       const csrfToken = await regenerateAndSaveSession(req, (nextSess) => {
         nextSess.admin = {
@@ -1005,7 +1051,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/login', authRateLimiter, async (req: Request, res: Response) => {
+  app.post('/api/admin/login', adminAuthRateLimiter, async (req: Request, res: Response) => {
     try {
       if (needsAdminSetup()) {
         res.status(403).json({
@@ -1087,7 +1133,7 @@ async function startServer() {
         });
         return;
       }
-      const syncedToSupabase = await syncPlatformSettingsToSupabase();
+      const syncedToSupabase = await syncPlatformSettingsToSupabase({ strict: true });
       const effectiveUsername = result.username || getEffectiveAdminUsername() || undefined;
       const csrfToken = await regenerateAndSaveSession(req, (nextSess) => {
         nextSess.admin = {
@@ -1167,7 +1213,7 @@ async function startServer() {
       });
       CONFIG.freeMaxVideoUploadMB = updated.freeMaxVideoUploadMB;
       CONFIG.premiumMaxVideoUploadMB = updated.premiumMaxVideoUploadMB;
-      await syncPlatformSettingsToSupabase();
+      await syncPlatformSettingsToSupabase({ strict: true });
       res.json({
         success: true,
         limits: {
@@ -1187,7 +1233,7 @@ async function startServer() {
         res.status(400).json({ error: 'A valid email address is required.' });
         return;
       }
-      const callerSession = extractSessionToken(req, 'admin');
+      const callerSession = await extractSessionToken(req, 'admin');
       const isAdminCaller = callerSession?.role === 'admin';
       const result = await registerOrUpdateUser({
         fullName: typeof fullName === 'string' ? fullName : '',
@@ -1273,7 +1319,7 @@ async function startServer() {
       res.json({ authenticated: true, role: 'admin', ...(csrfToken ? { csrfToken } : {}) });
       return;
     }
-    const user = getRegisteredUserByEmail(sessionCtx.sub);
+    const user = await resolveRegisteredUserByEmail(sessionCtx.sub);
     if (!user) {
       res.status(401).json({ error: 'User account not found.' });
       return;
@@ -1283,7 +1329,8 @@ async function startServer() {
 
   app.put('/api/users/profile', requireUserOrAdminAuth, async (req: Request, res: Response) => {
     try {
-      const userSessionCtx = extractSessionToken(req, 'user') || (req as RequestWithSession).verifiedSession!;
+      const userSessionCtx =
+        (await extractSessionToken(req, 'user')) || (req as RequestWithSession).verifiedSession!;
       if (userSessionCtx.role !== 'user') {
         res.status(403).json({ error: 'User session required to update user profile.' });
         return;
@@ -1336,8 +1383,17 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/admin/users', requireAdminAuth, async (_req: Request, res: Response) => {
+  app.delete('/api/admin/users', requireAdminAuth, async (req: Request, res: Response) => {
     try {
+      const confirmToken =
+        (req.body && typeof req.body.confirm === 'string' ? req.body.confirm : '') ||
+        String(req.headers['x-admin-confirm'] || '');
+      if (confirmToken !== 'DELETE_ALL_USERS') {
+        res.status(400).json({
+          error: 'Explicit confirmation required. Pass confirm: "DELETE_ALL_USERS" to delete all registered users.',
+        });
+        return;
+      }
       await deleteAllRegisteredUsers();
       res.json({ success: true });
     } catch (err) {
@@ -1391,8 +1447,17 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/reset-all', requireAdminAuth, async (_req: Request, res: Response) => {
+  app.post('/api/admin/reset-all', requireAdminAuth, async (req: Request, res: Response) => {
     try {
+      const confirmToken =
+        (req.body && typeof req.body.confirm === 'string' ? req.body.confirm : '') ||
+        String(req.headers['x-admin-confirm'] || '');
+      if (confirmToken !== 'RESET_ALL_DATA') {
+        res.status(400).json({
+          error: 'Explicit confirmation required. Pass confirm: "RESET_ALL_DATA" to reset all platform data.',
+        });
+        return;
+      }
       await resetAllAdminData();
       serverStats.totalJobsProcessed = 0;
       serverStats.totalBytesSaved = 0;
@@ -1403,16 +1468,16 @@ async function startServer() {
     }
   });
 
-  app.post('/api/analytics/tool-usage', async (req: Request, res: Response) => {
+  app.post('/api/analytics/tool-usage', analyticsRateLimiter, async (req: Request, res: Response) => {
     try {
       const { toolId, action, details } = req.body || {};
       if (!toolId || typeof toolId !== 'string') {
         res.status(400).json({ error: 'Missing toolId' });
         return;
       }
-      const callerSession = extractSessionToken(req);
+      const callerSession = await extractSessionToken(req);
       const verifiedEmail = callerSession?.role === 'user' ? callerSession.sub : undefined;
-      const verifiedUser = verifiedEmail ? getRegisteredUserByEmail(verifiedEmail) : null;
+      const verifiedUser = verifiedEmail ? await resolveRegisteredUserByEmail(verifiedEmail) : null;
       await recordToolUsageEvent({
         toolId,
         action: action === 'completed' ? 'completed' : 'opened',
@@ -1515,15 +1580,15 @@ async function startServer() {
 
   app.get('/api/media/download/:token', aiMediaRateLimiter, async (req: Request, res: Response) => {
     serverStats.totalJobsProcessed += 1;
-    const session = extractSessionToken(req);
+    const session = await extractSessionToken(req);
     await handleMediaDownload(req, res, session);
   });
 
   // ============================================================================
   // 3. HUGGING FACE & OPEN-SOURCE AI ENDPOINTS
   // ============================================================================
-  function resolveVerifiedActorId(req: Request): string {
-    const session = (req as RequestWithSession).verifiedSession || extractSessionToken(req);
+  async function resolveVerifiedActorId(req: Request): Promise<string> {
+    const session = (req as RequestWithSession).verifiedSession || (await extractSessionToken(req));
     if (session?.sub) return session.sub;
     return 'anonymous';
   }
@@ -1544,13 +1609,13 @@ async function startServer() {
     return Buffer.from(clean, 'base64');
   }
 
-  function authorizeJobAssetAccess(
+  async function authorizeJobAssetAccess(
     req: Request,
     res: Response,
     jobId: string,
     jobOwnerId?: string
-  ): boolean {
-    const session = extractSessionToken(req);
+  ): Promise<boolean> {
+    const session = await extractSessionToken(req);
     if (session) {
       if (session.role === 'admin' || (jobOwnerId && jobOwnerId === session.sub)) {
         return true;
@@ -1576,14 +1641,14 @@ async function startServer() {
   // Live availability, model catalog, usage quota & async job status polling
   app.get('/api/ai/status', async (req: Request, res: Response) => {
     try {
-      const callerSession = extractSessionToken(req);
+      const callerSession = await extractSessionToken(req);
       const jobId = typeof req.query.jobId === 'string' ? req.query.jobId.trim() : '';
       if (jobId) {
         if (!callerSession) {
           res.status(401).json({ error: 'Authentication required to inspect AI generation jobs.' });
           return;
         }
-        const job = getAiGenerationById(jobId);
+        const job = await resolveAiGenerationById(jobId);
         if (!job) {
           res.status(404).json({ error: 'AI generation job not found.' });
           return;
@@ -1612,11 +1677,11 @@ async function startServer() {
 
       const requestedUserId =
         typeof req.query.userId === 'string' ? req.query.userId.trim() : undefined;
-      let scopedGenerations: ReturnType<typeof listRecentAiGenerations> = [];
+      let scopedGenerations: Awaited<ReturnType<typeof listScopedAiGenerations>> = [];
       if (callerSession?.role === 'admin') {
-        scopedGenerations = listRecentAiGenerations(requestedUserId, 25);
+        scopedGenerations = await listScopedAiGenerations(requestedUserId, 25);
       } else if (callerSession?.role === 'user') {
-        scopedGenerations = listRecentAiGenerations(callerSession.sub, 25);
+        scopedGenerations = await listScopedAiGenerations(callerSession.sub, 25);
       }
 
       const signedGenerations = scopedGenerations.map((g) => ({
@@ -1650,63 +1715,71 @@ async function startServer() {
   );
 
   // Confined generated output asset retrieval (owner/admin Bearer session or HMAC access token)
-  app.get('/api/ai/outputs/:filename', async (req: Request, res: Response) => {
-    const filename = String(req.params.filename || '').trim();
-    const jobId = path.parse(filename).name;
-    const job = getAiGenerationById(jobId);
-    if (!authorizeJobAssetAccess(req, res, jobId, job?.userId)) {
-      return;
-    }
+  app.get('/api/ai/outputs/:filename', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const filename = String(req.params.filename || '').trim();
+      const jobId = path.parse(filename).name;
+      const job = await resolveAiGenerationById(jobId);
+      if (!(await authorizeJobAssetAccess(req, res, jobId, job?.userId))) {
+        return;
+      }
 
-    const asset = await resolveOutputAssetBuffer(filename);
-    if (!asset) {
-      res.status(404).json({ error: 'Generated output file not found.' });
-      return;
+      const asset = await resolveOutputAssetBuffer(filename);
+      if (!asset) {
+        res.status(404).json({ error: 'Generated output file not found.' });
+        return;
+      }
+      res.setHeader('Content-Type', job?.mimeType || asset.mimeType);
+      res.setHeader('Content-Length', String(asset.buffer.length));
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.send(asset.buffer);
+    } catch (err) {
+      next(err);
     }
-    res.setHeader('Content-Type', job?.mimeType || asset.mimeType);
-    res.setHeader('Content-Length', String(asset.buffer.length));
-    res.setHeader('Cache-Control', 'private, max-age=3600');
-    res.send(asset.buffer);
   });
 
   // Download async completed video/image job
-  app.get('/api/ai/jobs/:jobId/download', async (req: Request, res: Response) => {
-    const jobId = String(req.params.jobId || '').trim();
-    const job = getAiGenerationById(jobId);
-    if (!authorizeJobAssetAccess(req, res, jobId, job?.userId)) {
-      return;
-    }
-
-    const cached = getActiveJobBuffer(jobId);
-    if (cached) {
-      res.setHeader('Content-Type', cached.mimeType);
-      res.setHeader('Content-Length', String(cached.buffer.length));
-      res.setHeader('Content-Disposition', `inline; filename="${cached.filename}"`);
-      res.setHeader('Cache-Control', 'no-store');
-      res.send(cached.buffer);
-      return;
-    }
-
-    const candidates: string[] = [];
-    if (job?.outputUrl?.startsWith('/api/ai/outputs/')) {
-      const explicitName = job.outputUrl.split('?')[0].split('/').pop();
-      if (explicitName) candidates.push(explicitName);
-    }
-    candidates.push(`${jobId}.mp4`, `${jobId}.png`);
-
-    for (const candidate of candidates) {
-      const asset = await resolveOutputAssetBuffer(candidate);
-      if (asset) {
-        res.setHeader('Content-Type', job?.mimeType || asset.mimeType);
-        res.setHeader('Content-Length', String(asset.buffer.length));
-        res.setHeader('Content-Disposition', `inline; filename="${asset.filename}"`);
-        res.setHeader('Cache-Control', 'private, max-age=3600');
-        res.send(asset.buffer);
+  app.get('/api/ai/jobs/:jobId/download', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const jobId = String(req.params.jobId || '').trim();
+      const job = await resolveAiGenerationById(jobId);
+      if (!(await authorizeJobAssetAccess(req, res, jobId, job?.userId))) {
         return;
       }
-    }
 
-    res.status(404).json({ error: 'Generated file is not ready or has expired.' });
+      const cached = getActiveJobBuffer(jobId);
+      if (cached) {
+        res.setHeader('Content-Type', cached.mimeType);
+        res.setHeader('Content-Length', String(cached.buffer.length));
+        res.setHeader('Content-Disposition', `inline; filename="${cached.filename}"`);
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(cached.buffer);
+        return;
+      }
+
+      const candidates: string[] = [];
+      if (job?.outputUrl?.startsWith('/api/ai/outputs/')) {
+        const explicitName = job.outputUrl.split('?')[0].split('/').pop();
+        if (explicitName) candidates.push(explicitName);
+      }
+      candidates.push(`${jobId}.mp4`, `${jobId}.png`);
+
+      for (const candidate of candidates) {
+        const asset = await resolveOutputAssetBuffer(candidate);
+        if (asset) {
+          res.setHeader('Content-Type', job?.mimeType || asset.mimeType);
+          res.setHeader('Content-Length', String(asset.buffer.length));
+          res.setHeader('Content-Disposition', `inline; filename="${asset.filename}"`);
+          res.setHeader('Cache-Control', 'private, max-age=3600');
+          res.send(asset.buffer);
+          return;
+        }
+      }
+
+      res.status(404).json({ error: 'Generated file is not ready or has expired.' });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Structured AI Prompt Enhancer
@@ -1758,7 +1831,7 @@ async function startServer() {
         : cfCreds.configured
         ? '@cf/black-forest-labs/flux-1-schnell'
         : 'black-forest-labs/FLUX.1-schnell';
-    const verifiedUserId = resolveVerifiedActorId(req);
+    const verifiedUserId = await resolveVerifiedActorId(req);
     const clientIp = req.ip || 'unknown';
 
     if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
@@ -1879,7 +1952,7 @@ async function startServer() {
       allowPaidProviders = false,
       enhancedPrompt,
     } = req.body || {};
-    const verifiedUserId = resolveVerifiedActorId(req);
+    const verifiedUserId = await resolveVerifiedActorId(req);
 
     if (!imageBase64 || typeof imageBase64 !== 'string' || imageBase64.length < 64) {
       res.status(400).json({ error: 'Please upload a valid PNG, JPG, or WebP image to edit.' });
@@ -1938,7 +2011,7 @@ async function startServer() {
       model = 'briaai/RMBG-2.0',
       allowPaidProviders = false,
     } = req.body || {};
-    const verifiedUserId = resolveVerifiedActorId(req);
+    const verifiedUserId = await resolveVerifiedActorId(req);
     if (!imageBase64 || typeof imageBase64 !== 'string' || imageBase64.length < 64) {
       res.status(400).json({ error: 'Please upload a valid PNG, JPG, JPEG, or WebP image to remove its background.' });
       return;
@@ -1997,7 +2070,7 @@ async function startServer() {
       offsetX = 0,
       offsetY = 0,
     } = req.body || {};
-    const verifiedUserId = resolveVerifiedActorId(req);
+    const verifiedUserId = await resolveVerifiedActorId(req);
 
     if (!cutoutBase64 || typeof cutoutBase64 !== 'string' || cutoutBase64.length < 64) {
       res.status(400).json({ error: 'Missing transparent foreground cutout image.' });
@@ -2060,7 +2133,7 @@ async function startServer() {
       enhancedPrompt,
       async: asyncMode = false,
     } = req.body || {};
-    const verifiedUserId = resolveVerifiedActorId(req);
+    const verifiedUserId = await resolveVerifiedActorId(req);
 
     const cleanPrompt = typeof prompt === 'string' ? prompt.trim().slice(0, 800) : '';
     const hasImage = typeof imageBase64 === 'string' && imageBase64.length > 64;
@@ -2243,7 +2316,7 @@ async function startServer() {
     express.raw({ type: '*/*', limit: '2100mb' }),
     async (req: Request, res: Response) => {
       const bodyBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-      const allowedMB = getAllowedVideoUploadMB((req as RequestWithSession).verifiedSession);
+      const allowedMB = await getAllowedVideoUploadMB((req as RequestWithSession).verifiedSession);
       if (bodyBuffer.length > allowedMB * 1024 * 1024) {
         res.status(413).json({
           error: `Uploaded video exceeds the maximum allowed limit of ${allowedMB} MB for your current plan.`,

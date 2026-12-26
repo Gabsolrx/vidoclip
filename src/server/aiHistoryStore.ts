@@ -2,7 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import { resolveSupabaseEnv } from './supabaseStore';
+import { requireConfiguredSupabaseClient, resolveSupabaseEnv } from './supabaseStore';
 
 export type AiJobStatus = 'queued' | 'processing' | 'completed' | 'failed';
 
@@ -402,27 +402,24 @@ export async function saveOutputFileToDurableStorage(
 ): Promise<string> {
   const outputUrl = saveOutputFileToDisk(jobId, buffer, ext);
   const filename = path.basename(outputUrl);
-  const supabase = getSupabase();
+  const supabase = requireConfiguredSupabaseClient();
   if (supabase) {
-    try {
-      const bucketOk = await ensureStorageBucket(supabase);
-      if (bucketOk) {
-        const contentType = mimeType || inferMimeTypeFromExt(filename);
-        const { error } = await supabase.storage
-          .from(VIDOCLIP_STORAGE_BUCKET)
-          .upload(`outputs/${filename}`, buffer, {
-            contentType,
-            upsert: true,
-          });
-        if (error) {
-          console.warn('[Storage] Supabase upload warning:', error.message);
-        }
-      }
-    } catch (err) {
-      console.warn(
-        '[Storage] Supabase upload error:',
-        err instanceof Error ? err.message : 'Unknown storage error'
+    const bucketOk = await ensureStorageBucket(supabase);
+    if (!bucketOk) {
+      throw new Error(
+        `Failed to prepare Supabase Storage bucket "${VIDOCLIP_STORAGE_BUCKET}" for durable file output.`
       );
+    }
+    const contentType = mimeType || inferMimeTypeFromExt(filename);
+    const { error } = await supabase.storage
+      .from(VIDOCLIP_STORAGE_BUCKET)
+      .upload(`outputs/${filename}`, buffer, {
+        contentType,
+        upsert: true,
+      });
+    if (error) {
+      console.error('[Storage] Supabase upload failed:', error.message);
+      throw new Error(`Failed to save generated output to Supabase Storage: ${error.message}`);
     }
   }
   return outputUrl;
@@ -518,6 +515,28 @@ export function getActiveJobBuffer(jobId: string) {
   return activeJobBuffers.get(jobId) || null;
 }
 
+function mapSupabaseAiGenerationRow(row: Record<string, unknown>): AiGenerationRecord {
+  const status = (row.status || 'completed') as AiJobStatus;
+  return {
+    id: String(row.id || ''),
+    userId: String(row.user_id || 'anonymous'),
+    toolType: (row.tool_type || 'ai-image') as AiGenerationRecord['toolType'],
+    modelName: String(row.model_name || ''),
+    provider: String(row.provider || ''),
+    license: String(row.license || ''),
+    originalPrompt: String(row.original_prompt || ''),
+    enhancedPrompt: row.enhanced_prompt ? String(row.enhanced_prompt) : undefined,
+    status,
+    progress: status === 'failed' ? 0 : 100,
+    statusMessage: status === 'failed' ? 'Failed' : 'Completed',
+    outputUrl: row.output_url ? String(row.output_url) : undefined,
+    mimeType: row.mime_type ? String(row.mime_type) : undefined,
+    errorMessage: row.error_message ? String(row.error_message) : undefined,
+    createdAt: row.created_at ? new Date(String(row.created_at)).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(String(row.updated_at)).toISOString() : new Date().toISOString(),
+  };
+}
+
 export async function recordAiGeneration(
   record: Omit<AiGenerationRecord, 'createdAt' | 'updatedAt'> & {
     createdAt?: string;
@@ -542,30 +561,30 @@ export async function recordAiGeneration(
   }
   saveHistory(historyCache);
 
-  const supabase = getSupabase();
+  const supabase = requireConfiguredSupabaseClient();
   if (supabase) {
-    try {
-      await supabase.from('ai_generations').upsert(
-        {
-          id: fullRecord.id,
-          user_id: fullRecord.userId,
-          tool_type: fullRecord.toolType,
-          model_name: fullRecord.modelName,
-          provider: fullRecord.provider,
-          license: fullRecord.license,
-          original_prompt: fullRecord.originalPrompt,
-          enhanced_prompt: fullRecord.enhancedPrompt || null,
-          output_url: fullRecord.outputUrl || null,
-          mime_type: fullRecord.mimeType || null,
-          status: fullRecord.status,
-          error_message: fullRecord.errorMessage || null,
-          created_at: fullRecord.createdAt,
-          updated_at: fullRecord.updatedAt,
-        },
-        { onConflict: 'id' }
-      );
-    } catch {
-      // Table may not exist yet until SQL schema runs; local store remains authoritative
+    const { error } = await supabase.from('ai_generations').upsert(
+      {
+        id: fullRecord.id,
+        user_id: fullRecord.userId,
+        tool_type: fullRecord.toolType,
+        model_name: fullRecord.modelName,
+        provider: fullRecord.provider,
+        license: fullRecord.license,
+        original_prompt: fullRecord.originalPrompt,
+        enhanced_prompt: fullRecord.enhancedPrompt || null,
+        output_url: fullRecord.outputUrl || null,
+        mime_type: fullRecord.mimeType || null,
+        status: fullRecord.status,
+        error_message: fullRecord.errorMessage || null,
+        created_at: fullRecord.createdAt,
+        updated_at: fullRecord.updatedAt,
+      },
+      { onConflict: 'id' }
+    );
+    if (error) {
+      console.error('[Supabase] ai_generations upsert failed:', error.message);
+      throw new Error(`Failed to persist AI generation record to database: ${error.message}`);
     }
   }
 
@@ -576,34 +595,43 @@ export async function updateAiGenerationStatus(
   id: string,
   patch: Partial<AiGenerationRecord>
 ): Promise<AiGenerationRecord | null> {
-  const idx = historyCache.generations.findIndex((g) => g.id === id);
-  if (idx < 0) return null;
+  let idx = historyCache.generations.findIndex((g) => g.id === id);
+  let baseRecord = idx >= 0 ? historyCache.generations[idx] : await resolveAiGenerationById(id);
+  if (!baseRecord) return null;
+
   const nowIso = new Date().toISOString();
   const updated: AiGenerationRecord = {
-    ...historyCache.generations[idx],
+    ...baseRecord,
     ...patch,
     updatedAt: nowIso,
   };
-  historyCache.generations[idx] = updated;
+  if (idx >= 0) {
+    historyCache.generations[idx] = updated;
+  } else {
+    historyCache.generations.unshift(updated);
+    if (historyCache.generations.length > 150) {
+      historyCache.generations = historyCache.generations.slice(0, 150);
+    }
+  }
   saveHistory(historyCache);
 
-  const supabase = getSupabase();
+  const supabase = requireConfiguredSupabaseClient();
   if (supabase && (patch.status === 'completed' || patch.status === 'failed')) {
-    try {
-      await supabase
-        .from('ai_generations')
-        .update({
-          status: updated.status,
-          output_url: updated.outputUrl || null,
-          mime_type: updated.mimeType || null,
-          error_message: updated.errorMessage || null,
-          model_name: updated.modelName,
-          provider: updated.provider,
-          updated_at: nowIso,
-        })
-        .eq('id', id);
-    } catch {
-      // ignore if table not created yet
+    const { error } = await supabase
+      .from('ai_generations')
+      .update({
+        status: updated.status,
+        output_url: updated.outputUrl || null,
+        mime_type: updated.mimeType || null,
+        error_message: updated.errorMessage || null,
+        model_name: updated.modelName,
+        provider: updated.provider,
+        updated_at: nowIso,
+      })
+      .eq('id', id);
+    if (error) {
+      console.error('[Supabase] ai_generations status update failed:', error.message);
+      throw new Error(`Failed to update AI generation status in database: ${error.message}`);
     }
   }
 
@@ -625,24 +653,7 @@ export async function hydrateAiHistoryFromSupabase(): Promise<boolean> {
       if (!row.id) continue;
       const idStr = String(row.id);
       if (historyCache.generations.some((g) => g.id === idStr)) continue;
-      historyCache.generations.push({
-        id: idStr,
-        userId: String(row.user_id || 'anonymous'),
-        toolType: (row.tool_type || 'ai-image') as AiGenerationRecord['toolType'],
-        modelName: String(row.model_name || ''),
-        provider: String(row.provider || ''),
-        license: String(row.license || ''),
-        originalPrompt: String(row.original_prompt || ''),
-        enhancedPrompt: row.enhanced_prompt ? String(row.enhanced_prompt) : undefined,
-        status: (row.status || 'completed') as AiJobStatus,
-        progress: row.status === 'failed' ? 0 : 100,
-        statusMessage: row.status === 'failed' ? 'Failed' : 'Completed',
-        outputUrl: row.output_url ? String(row.output_url) : undefined,
-        mimeType: row.mime_type ? String(row.mime_type) : undefined,
-        errorMessage: row.error_message ? String(row.error_message) : undefined,
-        createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
-        updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
-      });
+      historyCache.generations.push(mapSupabaseAiGenerationRow(row as Record<string, unknown>));
     }
     historyCache.generations.sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
@@ -686,9 +697,75 @@ export function getAiGenerationById(id: string): AiGenerationRecord | null {
   return historyCache.generations.find((g) => g.id === id) || null;
 }
 
+export async function resolveAiGenerationById(id: string): Promise<AiGenerationRecord | null> {
+  const cleanId = id.trim();
+  if (!cleanId) return null;
+  const cached = historyCache.generations.find((g) => g.id === cleanId);
+  if (cached) return cached;
+
+  const supabase = requireConfiguredSupabaseClient();
+  if (!supabase) return null;
+
+  const { data, error } = await supabase
+    .from('ai_generations')
+    .select('*')
+    .eq('id', cleanId)
+    .maybeSingle();
+
+  if (error) {
+    console.error('[Supabase] resolveAiGenerationById query failed:', error.message);
+    throw new Error(`Failed to fetch AI generation record: ${error.message}`);
+  }
+  if (!data || !data.id) return null;
+
+  return mapSupabaseAiGenerationRow(data as Record<string, unknown>);
+}
+
 export function listRecentAiGenerations(userId?: string, limit = 30): AiGenerationRecord[] {
   const filtered = userId
     ? historyCache.generations.filter((g) => g.userId === userId)
     : historyCache.generations;
   return filtered.slice(0, limit);
+}
+
+export async function listScopedAiGenerations(userId?: string, limit = 30): Promise<AiGenerationRecord[]> {
+  const supabase = requireConfiguredSupabaseClient();
+  if (!supabase) {
+    return listRecentAiGenerations(userId, limit);
+  }
+
+  let query = supabase
+    .from('ai_generations')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(limit);
+
+  if (userId) {
+    query = query.eq('user_id', userId);
+  }
+
+  const { data, error } = await query;
+  if (error) {
+    console.error('[Supabase] listScopedAiGenerations query failed:', error.message);
+    throw new Error(`Failed to fetch AI generation history: ${error.message}`);
+  }
+
+  const byId = new Map<string, AiGenerationRecord>();
+  if (Array.isArray(data)) {
+    for (const row of data) {
+      if (!row?.id) continue;
+      const mapped = mapSupabaseAiGenerationRow(row as Record<string, unknown>);
+      byId.set(mapped.id, mapped);
+    }
+  }
+  for (const local of historyCache.generations) {
+    if (userId && local.userId !== userId) continue;
+    if (!byId.has(local.id)) {
+      byId.set(local.id, local);
+    }
+  }
+
+  return Array.from(byId.values())
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .slice(0, limit);
 }
