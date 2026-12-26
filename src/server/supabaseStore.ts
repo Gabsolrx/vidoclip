@@ -58,6 +58,15 @@ export interface ToolUsageSummary {
   lastUsedAt: string | null;
 }
 
+export interface PlatformAdSettings {
+  nativeMode: 'TEST' | 'LIVE';
+  nativeEnabled: boolean;
+  bannerMode: 'TEST' | 'LIVE';
+  bannerEnabled: boolean;
+  overridden: boolean;
+  updatedAt?: string | null;
+}
+
 interface PersistedAdminData {
   users: StoredUserRecord[];
   usageEvents: ToolUsageEvent[];
@@ -80,6 +89,7 @@ interface PersistedAdminData {
     freeMaxVideoUploadMB: number;
     premiumMaxVideoUploadMB: number;
   };
+  adSettings?: PlatformAdSettings;
 }
 
 export const PLATFORM_TOOLS_CATALOG: Array<{
@@ -318,6 +328,14 @@ function createInitialStore(): PersistedAdminData {
       freeMaxVideoUploadMB: 300,
       premiumMaxVideoUploadMB: 2048,
     },
+    adSettings: {
+      nativeMode: 'TEST',
+      nativeEnabled: false,
+      bannerMode: 'TEST',
+      bannerEnabled: false,
+      overridden: false,
+      updatedAt: null,
+    },
   };
 }
 
@@ -413,21 +431,61 @@ export async function syncPlatformSettingsToSupabase(options?: { strict?: boolea
   const supabase = options?.strict ? requireConfiguredSupabaseClient() : getSupabaseClient();
   if (!supabase) return false;
   const limits = getPlatformLimits();
+  const adSettings = getPlatformAdSettings();
+  const basePayload = {
+    id: 'default',
+    admin_username: storeCache.adminUsername || null,
+    admin_passcode_hash: storeCache.adminPasscodeHash || null,
+    is_custom_admin_passcode: Boolean(storeCache.isCustomAdminPasscode),
+    free_max_video_upload_mb: limits.freeMaxVideoUploadMB,
+    premium_max_video_upload_mb: limits.premiumMaxVideoUploadMB,
+    is_database_connected: Boolean(storeCache.isDatabaseConnected),
+    schema_connected_at: storeCache.schemaConnectedAt || null,
+    updated_at: new Date().toISOString(),
+  };
+  const fullPayload = {
+    ...basePayload,
+    ad_mode: adSettings.nativeMode === 'LIVE' || adSettings.bannerMode === 'LIVE' ? 'LIVE' : 'TEST',
+    ad_native_mode: adSettings.nativeMode,
+    ad_native_enabled: adSettings.nativeEnabled,
+    ad_banner_mode: adSettings.bannerMode,
+    ad_banner_enabled: adSettings.bannerEnabled,
+    ad_settings_overridden: adSettings.overridden,
+  };
   try {
-    const { error } = await supabase.from('platform_settings').upsert(
-      {
-        id: 'default',
-        admin_username: storeCache.adminUsername || null,
-        admin_passcode_hash: storeCache.adminPasscodeHash || null,
-        is_custom_admin_passcode: Boolean(storeCache.isCustomAdminPasscode),
-        free_max_video_upload_mb: limits.freeMaxVideoUploadMB,
-        premium_max_video_upload_mb: limits.premiumMaxVideoUploadMB,
-        is_database_connected: Boolean(storeCache.isDatabaseConnected),
-        schema_connected_at: storeCache.schemaConnectedAt || null,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'id' }
-    );
+    let { error } = await supabase
+      .from('platform_settings')
+      .upsert(fullPayload, { onConflict: 'id' });
+
+    if (
+      error &&
+      /ad_native_mode|ad_banner_mode|schema cache/i.test(error.message || '')
+    ) {
+      const legacyAdPayload = {
+        ...basePayload,
+        ad_mode: adSettings.nativeMode === 'LIVE' || adSettings.bannerMode === 'LIVE' ? 'LIVE' : 'TEST',
+        ad_native_enabled: adSettings.nativeEnabled,
+        ad_banner_enabled: adSettings.bannerEnabled,
+        ad_settings_overridden: adSettings.overridden,
+      };
+      const retryLegacy = await supabase
+        .from('platform_settings')
+        .upsert(legacyAdPayload, { onConflict: 'id' });
+      error = retryLegacy.error;
+    }
+
+    if (
+      error &&
+      /ad_mode|ad_native_enabled|ad_banner_enabled|ad_settings_overridden|schema cache/i.test(
+        error.message || ''
+      )
+    ) {
+      const retry = await supabase
+        .from('platform_settings')
+        .upsert(basePayload, { onConflict: 'id' });
+      error = retry.error;
+    }
+
     if (error) {
       console.error('[Supabase] platform_settings upsert failed:', error.message);
       if (options?.strict) {
@@ -503,6 +561,43 @@ export async function hydrateFromSupabase(): Promise<boolean> {
       }
       if (settingsRow.schema_connected_at && !storeCache.schemaConnectedAt) {
         storeCache.schemaConnectedAt = String(settingsRow.schema_connected_at);
+      }
+      if (
+        settingsRow.ad_native_mode !== undefined ||
+        settingsRow.ad_banner_mode !== undefined ||
+        settingsRow.ad_mode !== undefined ||
+        settingsRow.ad_native_enabled !== undefined ||
+        settingsRow.ad_banner_enabled !== undefined ||
+        settingsRow.ad_settings_overridden !== undefined
+      ) {
+        const legacyMode =
+          String(settingsRow.ad_mode || '').trim().toUpperCase() === 'LIVE' ? 'LIVE' : 'TEST';
+        const nativeMode =
+          settingsRow.ad_native_mode !== undefined
+            ? String(settingsRow.ad_native_mode || '').trim().toUpperCase() === 'LIVE'
+              ? 'LIVE'
+              : 'TEST'
+            : legacyMode;
+        const bannerMode =
+          settingsRow.ad_banner_mode !== undefined
+            ? String(settingsRow.ad_banner_mode || '').trim().toUpperCase() === 'LIVE'
+              ? 'LIVE'
+              : 'TEST'
+            : legacyMode;
+        storeCache.adSettings = {
+          nativeMode,
+          nativeEnabled:
+            typeof settingsRow.ad_native_enabled === 'boolean'
+              ? settingsRow.ad_native_enabled
+              : false,
+          bannerMode,
+          bannerEnabled:
+            typeof settingsRow.ad_banner_enabled === 'boolean'
+              ? settingsRow.ad_banner_enabled
+              : false,
+          overridden: Boolean(settingsRow.ad_settings_overridden),
+          updatedAt: settingsRow.updated_at ? String(settingsRow.updated_at) : null,
+        };
       }
     } else if (!settingsErr && storeCache.isCustomAdminPasscode && storeCache.adminPasscodeHash) {
       void syncPlatformSettingsToSupabase();
@@ -1086,6 +1181,7 @@ export async function resetAllAdminData(): Promise<void> {
   };
   const currentConnected = storeCache.isDatabaseConnected;
   const currentConnectedAt = storeCache.schemaConnectedAt;
+  const currentAdSettings = getPlatformAdSettings();
 
   storeCache = {
     ...createInitialStore(),
@@ -1093,6 +1189,7 @@ export async function resetAllAdminData(): Promise<void> {
     ...(currentPassHash ? { adminPasscodeHash: currentPassHash } : {}),
     isCustomAdminPasscode: currentCustomFlag,
     limits: currentLimits,
+    adSettings: currentAdSettings,
     isDatabaseConnected: currentConnected,
     schemaConnectedAt: currentConnectedAt,
   };
@@ -1495,6 +1592,113 @@ export function updatePlatformLimits(params: {
   return storeCache.limits;
 }
 
+function parseBackendAdMode(raw: unknown): 'TEST' | 'LIVE' {
+  if (typeof raw === 'string' && raw.trim().toUpperCase() === 'LIVE') {
+    return 'LIVE';
+  }
+  return 'TEST';
+}
+
+function parseBackendStrictBoolean(raw: unknown): boolean {
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw !== 'string') return false;
+  return raw.trim().toLowerCase() === 'true';
+}
+
+export function getBackendAdEnvDefaults(): {
+  nativeMode: 'TEST' | 'LIVE';
+  nativeEnabled: boolean;
+  bannerMode: 'TEST' | 'LIVE';
+  bannerEnabled: boolean;
+  hasAnyBackendAdEnv: boolean;
+} {
+  const rawNativeMode = readEnvInsensitive(['ADSTERRA_NATIVE_MODE']);
+  const rawNativeEnabled = readEnvInsensitive(['ADSTERRA_NATIVE_ENABLED']);
+  const rawBannerMode = readEnvInsensitive(['ADSTERRA_BANNER_MODE']);
+  const rawBannerEnabled = readEnvInsensitive(['ADSTERRA_BANNER_ENABLED']);
+  const hasAnyBackendAdEnv = Boolean(
+    rawNativeMode || rawNativeEnabled || rawBannerMode || rawBannerEnabled
+  );
+
+  return {
+    nativeMode: parseBackendAdMode(rawNativeMode),
+    nativeEnabled: parseBackendStrictBoolean(rawNativeEnabled),
+    bannerMode: parseBackendAdMode(rawBannerMode),
+    bannerEnabled: parseBackendStrictBoolean(rawBannerEnabled),
+    hasAnyBackendAdEnv,
+  };
+}
+
+export function getPlatformAdSettings(): PlatformAdSettings {
+  const envDefaults = getBackendAdEnvDefaults();
+  if (!storeCache.adSettings || !storeCache.adSettings.overridden) {
+    return {
+      nativeMode: envDefaults.nativeMode,
+      nativeEnabled: envDefaults.nativeEnabled,
+      bannerMode: envDefaults.bannerMode,
+      bannerEnabled: envDefaults.bannerEnabled,
+      overridden: false,
+      updatedAt: storeCache.adSettings?.updatedAt || null,
+    };
+  }
+  return {
+    nativeMode: parseBackendAdMode(storeCache.adSettings.nativeMode),
+    nativeEnabled: Boolean(storeCache.adSettings.nativeEnabled),
+    bannerMode: parseBackendAdMode(storeCache.adSettings.bannerMode),
+    bannerEnabled: Boolean(storeCache.adSettings.bannerEnabled),
+    overridden: true,
+    updatedAt: storeCache.adSettings.updatedAt || null,
+  };
+}
+
+export function updatePlatformAdSettings(params: {
+  mode?: 'TEST' | 'LIVE';
+  nativeMode?: 'TEST' | 'LIVE';
+  bannerMode?: 'TEST' | 'LIVE';
+  nativeEnabled?: boolean;
+  bannerEnabled?: boolean;
+  resetToDefaults?: boolean;
+}): PlatformAdSettings {
+  if (params.resetToDefaults) {
+    const envDefaults = getBackendAdEnvDefaults();
+    storeCache.adSettings = {
+      nativeMode: envDefaults.nativeMode,
+      nativeEnabled: envDefaults.nativeEnabled,
+      bannerMode: envDefaults.bannerMode,
+      bannerEnabled: envDefaults.bannerEnabled,
+      overridden: false,
+      updatedAt: new Date().toISOString(),
+    };
+  } else {
+    const current = getPlatformAdSettings();
+    const nextNativeMode =
+      params.nativeMode === 'LIVE' || params.nativeMode === 'TEST'
+        ? params.nativeMode
+        : params.mode === 'LIVE' || params.mode === 'TEST'
+        ? params.mode
+        : current.nativeMode;
+    const nextBannerMode =
+      params.bannerMode === 'LIVE' || params.bannerMode === 'TEST'
+        ? params.bannerMode
+        : params.mode === 'LIVE' || params.mode === 'TEST'
+        ? params.mode
+        : current.bannerMode;
+
+    storeCache.adSettings = {
+      nativeMode: nextNativeMode,
+      nativeEnabled:
+        typeof params.nativeEnabled === 'boolean' ? params.nativeEnabled : current.nativeEnabled,
+      bannerMode: nextBannerMode,
+      bannerEnabled:
+        typeof params.bannerEnabled === 'boolean' ? params.bannerEnabled : current.bannerEnabled,
+      overridden: true,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+  saveLocalStore(storeCache);
+  return getPlatformAdSettings();
+}
+
 export async function connectDatabaseSchemaWithWebsite(activeFrontendUser?: {
   name?: string;
   fullName?: string;
@@ -1739,14 +1943,34 @@ export async function testSupabaseConnection(): Promise<{
 
 export function getPublicPlatformConfigSummary(): {
   limits: { freeMaxVideoUploadMB: number; premiumMaxVideoUploadMB: number };
+  advertising?: {
+    nativeMode: 'TEST' | 'LIVE';
+    nativeEnabled: boolean;
+    bannerMode: 'TEST' | 'LIVE';
+    bannerEnabled: boolean;
+  };
   isDatabaseConnected: boolean;
   supabaseConnected: boolean;
   isCustomAdminPasscode: boolean;
 } {
   const sb = getSupabaseStatusSummary();
   const isDb = Boolean(storeCache.isDatabaseConnected || storeCache.schemaConnectedAt || sb.configured);
+  const envDefaults = getBackendAdEnvDefaults();
+  const ad = getPlatformAdSettings();
+  const shouldExposeBackendAdvertising = envDefaults.hasAnyBackendAdEnv || ad.overridden;
+
   return {
     limits: getPlatformLimits(),
+    ...(shouldExposeBackendAdvertising
+      ? {
+          advertising: {
+            nativeMode: ad.nativeMode,
+            nativeEnabled: ad.nativeEnabled,
+            bannerMode: ad.bannerMode,
+            bannerEnabled: ad.bannerEnabled,
+          },
+        }
+      : {}),
     isDatabaseConnected: isDb,
     supabaseConnected: Boolean(storeCache.isDatabaseConnected && sb.configured),
     isCustomAdminPasscode: isCustomAdminPasscodeSet(),

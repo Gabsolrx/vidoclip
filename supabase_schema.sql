@@ -56,13 +56,25 @@ CREATE TABLE IF NOT EXISTS public.platform_settings (
   is_custom_admin_passcode BOOLEAN NOT NULL DEFAULT FALSE,
   free_max_video_upload_mb INTEGER NOT NULL DEFAULT 300,
   premium_max_video_upload_mb INTEGER NOT NULL DEFAULT 2048,
+  ad_mode TEXT NOT NULL DEFAULT 'TEST',
+  ad_native_mode TEXT NOT NULL DEFAULT 'TEST',
+  ad_native_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  ad_banner_mode TEXT NOT NULL DEFAULT 'TEST',
+  ad_banner_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  ad_settings_overridden BOOLEAN NOT NULL DEFAULT FALSE,
   is_database_connected BOOLEAN NOT NULL DEFAULT FALSE,
   schema_connected_at TIMESTAMPTZ,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 ALTER TABLE public.platform_settings
-  ADD COLUMN IF NOT EXISTS admin_username TEXT;
+  ADD COLUMN IF NOT EXISTS admin_username TEXT,
+  ADD COLUMN IF NOT EXISTS ad_mode TEXT NOT NULL DEFAULT 'TEST',
+  ADD COLUMN IF NOT EXISTS ad_native_mode TEXT NOT NULL DEFAULT 'TEST',
+  ADD COLUMN IF NOT EXISTS ad_native_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS ad_banner_mode TEXT NOT NULL DEFAULT 'TEST',
+  ADD COLUMN IF NOT EXISTS ad_banner_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS ad_settings_overridden BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS public.user_sessions (
   sid TEXT PRIMARY KEY,

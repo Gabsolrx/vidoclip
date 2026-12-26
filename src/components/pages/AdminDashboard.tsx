@@ -1,7 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAdsterra } from '../../context/AdsterraContext';
-import { ADSTERRA_PUBLISHER_CODES, AdsterraBannerSize } from '../../config/adsterra';
+import {
+  ADSTERRA_PUBLISHER_CODES,
+  AdsterraBannerSize,
+  AdsterraServerSettings,
+} from '../../config/adsterra';
 import { AdsterraDisplayBanner, AdsterraNativeBanner } from '../ads/AdsterraManager';
 import { apiFetch, setCsrfToken } from '../../config/api';
 
@@ -71,6 +75,7 @@ interface AdminDashboardResponse {
     freeMaxImageUploadMB: number;
     rateLimitRequestsPerMin: number;
   };
+  advertising?: AdsterraServerSettings;
 }
 
 const SUPABASE_SQL_SCHEMA = `-- Run this SQL in your Supabase Project SQL Editor (Safe & Non-Destructive)
@@ -128,13 +133,25 @@ CREATE TABLE IF NOT EXISTS public.platform_settings (
   is_custom_admin_passcode BOOLEAN NOT NULL DEFAULT FALSE,
   free_max_video_upload_mb INTEGER NOT NULL DEFAULT 300,
   premium_max_video_upload_mb INTEGER NOT NULL DEFAULT 2048,
+  ad_mode TEXT NOT NULL DEFAULT 'TEST',
+  ad_native_mode TEXT NOT NULL DEFAULT 'TEST',
+  ad_native_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  ad_banner_mode TEXT NOT NULL DEFAULT 'TEST',
+  ad_banner_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  ad_settings_overridden BOOLEAN NOT NULL DEFAULT FALSE,
   is_database_connected BOOLEAN NOT NULL DEFAULT FALSE,
   schema_connected_at TIMESTAMPTZ,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 ALTER TABLE public.platform_settings
-  ADD COLUMN IF NOT EXISTS admin_username TEXT;
+  ADD COLUMN IF NOT EXISTS admin_username TEXT,
+  ADD COLUMN IF NOT EXISTS ad_mode TEXT NOT NULL DEFAULT 'TEST',
+  ADD COLUMN IF NOT EXISTS ad_native_mode TEXT NOT NULL DEFAULT 'TEST',
+  ADD COLUMN IF NOT EXISTS ad_native_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS ad_banner_mode TEXT NOT NULL DEFAULT 'TEST',
+  ADD COLUMN IF NOT EXISTS ad_banner_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS ad_settings_overridden BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS public.user_sessions (
   sid TEXT PRIMARY KEY,
@@ -214,16 +231,20 @@ ON CONFLICT (id) DO NOTHING;`;
 export const AdminDashboard: React.FC = () => {
   const { addToast, user, freeMaxVideoUploadMB, setFreeMaxVideoUploadMB, refreshSession } = useApp();
   const {
-    mode: adMode,
+    nativeMode,
+    bannerMode,
     envDefaults: adEnvDefaults,
     hasAdminOverrides: adHasOverrides,
+    isSavingAdSettings,
+    adSettingsUpdatedAt,
     nativeEnabled: adNativeEnabled,
     bannerEnabled: adBannerEnabled,
     nativeConfigured: adNativeConfigured,
     bannerConfigured: adBannerConfigured,
-    nativeCodePresent,
     isBannerSizeConfigured,
-    setAdminMode,
+    applyServerAdSettings,
+    setNativeMode,
+    setBannerMode,
     setNativeEnabled: setAdNativeEnabled,
     setBannerEnabled: setAdBannerEnabled,
     resetAdminOverrides: resetAdOverrides,
@@ -241,7 +262,7 @@ export const AdminDashboard: React.FC = () => {
   const [needsAdminUsernameSetup, setNeedsAdminUsernameSetup] = useState(false);
   const [isEnvAdminUsernameLocked, setIsEnvAdminUsernameLocked] = useState(false);
   const [isEnvAdminPasscodeLocked, setIsEnvAdminPasscodeLocked] = useState(false);
-  const [activeTab, setActiveTab] = useState<'overview' | 'users' | 'activity' | 'advertising' | 'database'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'users' | 'activity' | 'database' | 'settings'>('overview');
   const [adPreviewBannerSize, setAdPreviewBannerSize] = useState<AdsterraBannerSize>('728x90');
   const [data, setData] = useState<AdminDashboardResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -362,6 +383,9 @@ export const AdminDashboard: React.FC = () => {
         setFreeVideoLimit(loadedFreeLimit);
         setFreeMaxVideoUploadMB(loadedFreeLimit);
         setProVideoLimit(payload.limits.premiumMaxVideoUploadMB || 2048);
+      }
+      if (payload.advertising) {
+        applyServerAdSettings(payload.advertising);
       }
     } catch {
       if (!silent) {
@@ -966,14 +990,14 @@ export const AdminDashboard: React.FC = () => {
 
   const activeSectionLabel =
     activeTab === 'overview'
-      ? 'Overview, Upload Quotas & Tool Analytics'
+      ? 'Overview & Tool Analytics'
       : activeTab === 'users'
       ? 'Registered Users'
       : activeTab === 'activity'
       ? 'Activity Log'
-      : activeTab === 'advertising'
-      ? 'Advertising & Adsterra Controls'
-      : 'Database, Quotas & Security';
+      : activeTab === 'database'
+      ? 'Database & SQL Schema'
+      : 'Platform Settings & Advertising';
 
   const renderUploadQuotasCard = () => (
     <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-6 space-y-5">
@@ -1464,18 +1488,6 @@ export const AdminDashboard: React.FC = () => {
               </button>
 
               <button
-                onClick={() => setActiveTab('advertising')}
-                className={`w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
-                  activeTab === 'advertising'
-                    ? 'bg-cyan-500 text-slate-950'
-                    : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
-                }`}
-              >
-                <span>Advertising & Ads</span>
-                <span className="font-mono tabular-nums text-[11px]">{adMode}</span>
-              </button>
-
-              <button
                 onClick={() => setActiveTab('database')}
                 className={`w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
                   activeTab === 'database'
@@ -1483,8 +1495,22 @@ export const AdminDashboard: React.FC = () => {
                     : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
                 }`}
               >
-                <span>Database & Quotas</span>
+                <span>Database</span>
                 <span className="font-mono tabular-nums text-[11px]">SQL</span>
+              </button>
+
+              <button
+                onClick={() => setActiveTab('settings')}
+                className={`w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
+                  activeTab === 'settings'
+                    ? 'bg-cyan-500 text-slate-950'
+                    : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
+                }`}
+              >
+                <span>Settings</span>
+                <span className="font-mono tabular-nums text-[11px]">
+                  {nativeMode === 'LIVE' || bannerMode === 'LIVE' ? 'LIVE' : 'TEST'}
+                </span>
               </button>
             </nav>
 
@@ -1575,15 +1601,9 @@ export const AdminDashboard: React.FC = () => {
               </div>
             </div>
 
-            {/* VIEW 1: OVERVIEW, UPLOAD QUOTAS, PASSWORD SETTINGS & TOOL USAGE ANALYSIS */}
+            {/* VIEW 1: OVERVIEW & TOOL USAGE ANALYSIS */}
             {activeTab === 'overview' && (
               <div className="space-y-6">
-                {/* Platform Upload Quotas (Free Starter Max Video Upload up to 1000 MB) */}
-                {renderUploadQuotasCard()}
-
-                {/* Change Admin Dashboard Password Setting */}
-                {renderAdminPasswordSettingsCard()}
-
                 {/* Per-Tool Usage Analysis Table */}
                 <div className="bg-[#0F172A] border border-slate-800 rounded-xl overflow-hidden">
                   <div className="p-5 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -2075,267 +2095,7 @@ export const AdminDashboard: React.FC = () => {
               </div>
             )}
 
-            {/* VIEW 3.5: ADVERTISING & ADSTERRA MANAGEMENT */}
-            {activeTab === 'advertising' && (
-              <div className="space-y-6">
-                <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-6 space-y-6">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
-                    <div>
-                      <h2 className="text-base font-bold text-white">
-                        Adsterra Advertising Control Center
-                      </h2>
-                      <p className="text-xs text-slate-400 mt-0.5">
-                        Switch between TEST MODE and LIVE MODE, toggle Native and Standard Display Banners independently, and preview approved dashboard placements.
-                      </p>
-                    </div>
-                    {adHasOverrides && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          resetAdOverrides();
-                          addToast('info', 'Reset to Vercel env defaults', `Restored mode=${adEnvDefaults.mode}`);
-                        }}
-                        className="px-3.5 py-1.5 rounded-lg bg-[#080B16] hover:bg-slate-800 text-cyan-300 border border-slate-700 text-xs font-semibold cursor-pointer self-start sm:self-auto"
-                      >
-                        Reset to Env Defaults
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Mode Switch & Independent Format Toggles */}
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                    <div className="p-4 rounded-xl bg-[#080B16] border border-slate-800 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-semibold text-slate-200">Advertising Mode</span>
-                        <span
-                          className={`font-mono text-xs font-bold ${
-                            adMode === 'LIVE' ? 'text-emerald-400' : 'text-amber-300'
-                          }`}
-                        >
-                          {adMode}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAdminMode('TEST');
-                            addToast('info', 'Adsterra TEST MODE active', 'Simulated previews shown. External scripts disabled.');
-                          }}
-                          className={`py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                            adMode === 'TEST'
-                              ? 'bg-amber-400 text-slate-950'
-                              : 'bg-[#0F172A] text-slate-300 border border-slate-800 hover:text-white'
-                          }`}
-                        >
-                          TEST MODE
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAdminMode('LIVE');
-                            if (!adNativeConfigured && !adBannerConfigured) {
-                              addToast(
-                                'warning',
-                                'LIVE MODE enabled with pending codes',
-                                'Simulated ads stopped. Add Adsterra script codes and set VITE_ADSTERRA_*_CODE_CONFIGURED=true to serve live ads.'
-                              );
-                            } else {
-                              addToast('success', 'Adsterra LIVE MODE active', 'Configured publisher placements will render.');
-                            }
-                          }}
-                          className={`py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                            adMode === 'LIVE'
-                              ? 'bg-emerald-500 text-slate-950'
-                              : 'bg-[#0F172A] text-slate-300 border border-slate-800 hover:text-white'
-                          }`}
-                        >
-                          LIVE MODE
-                        </button>
-                      </div>
-                      <p className="text-[11px] text-slate-400">
-                        Vercel build default: <code className="font-mono text-cyan-400">{adEnvDefaults.mode}</code>
-                      </p>
-                    </div>
-
-                    <div className="p-4 rounded-xl bg-[#080B16] border border-slate-800 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-semibold text-slate-200">Native Banner Ads</span>
-                        <span
-                          className={`font-mono text-xs font-bold ${
-                            adNativeEnabled ? 'text-emerald-400' : 'text-slate-500'
-                          }`}
-                        >
-                          {adNativeEnabled ? 'ENABLED' : 'DISABLED'}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAdNativeEnabled(!adNativeEnabled);
-                          addToast('info', `Native Banner ${!adNativeEnabled ? 'enabled' : 'disabled'}`);
-                        }}
-                        className={`w-full py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                          adNativeEnabled
-                            ? 'bg-cyan-500 hover:bg-cyan-400 text-slate-950'
-                            : 'bg-[#0F172A] hover:bg-slate-800 text-slate-300 border border-slate-700'
-                        }`}
-                      >
-                        {adNativeEnabled ? 'Disable Native Banner' : 'Enable Native Banner'}
-                      </button>
-                      <p className="text-[11px] text-slate-400">
-                        Script slot:{' '}
-                        <span className={adNativeConfigured ? 'text-emerald-400 font-semibold' : 'text-amber-300'}>
-                          {adNativeConfigured
-                            ? 'Configured'
-                            : nativeCodePresent
-                            ? 'Code Present · Env Flag Off'
-                            : 'Not Configured'}
-                        </span>
-                      </p>
-                    </div>
-
-                    <div className="p-4 rounded-xl bg-[#080B16] border border-slate-800 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-semibold text-slate-200">Standard Display Banners</span>
-                        <span
-                          className={`font-mono text-xs font-bold ${
-                            adBannerEnabled ? 'text-emerald-400' : 'text-slate-500'
-                          }`}
-                        >
-                          {adBannerEnabled ? 'ENABLED' : 'DISABLED'}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAdBannerEnabled(!adBannerEnabled);
-                          addToast('info', `Standard Banner ${!adBannerEnabled ? 'enabled' : 'disabled'}`);
-                        }}
-                        className={`w-full py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                          adBannerEnabled
-                            ? 'bg-cyan-500 hover:bg-cyan-400 text-slate-950'
-                            : 'bg-[#0F172A] hover:bg-slate-800 text-slate-300 border border-slate-700'
-                        }`}
-                      >
-                        {adBannerEnabled ? 'Disable Standard Banner' : 'Enable Standard Banner'}
-                      </button>
-                      <p className="text-[11px] text-slate-400">
-                        Script status:{' '}
-                        <span className={adBannerConfigured ? 'text-emerald-400 font-semibold' : 'text-amber-300'}>
-                          {adBannerConfigured ? 'Configured' : 'Not Configured'}
-                        </span>
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Publisher Code & Env Readiness Matrix */}
-                  <div className="overflow-x-auto border border-slate-800 rounded-xl">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-[#080B16] text-slate-400 border-b border-slate-800">
-                        <tr>
-                          <th className="py-2.5 px-4">Ad Format / Placement</th>
-                          <th className="py-2.5 px-4">Dimensions</th>
-                          <th className="py-2.5 px-4">Toggle</th>
-                          <th className="py-2.5 px-4">Code Configured</th>
-                          <th className="py-2.5 px-4">Deployment Safety</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/80">
-                        <tr>
-                          <td className="py-2.5 px-4 font-semibold text-white">Native Banner</td>
-                          <td className="py-2.5 px-4 font-mono text-slate-300">Responsive Grid (1/page)</td>
-                          <td className="py-2.5 px-4 font-mono text-cyan-400">
-                            {adNativeEnabled ? 'ON' : 'OFF'}
-                          </td>
-                          <td className="py-2.5 px-4">
-                            <span className={adNativeConfigured ? 'text-emerald-400 font-semibold' : 'text-amber-300'}>
-                              {adNativeConfigured ? 'Configured' : 'Not Configured'}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-4 text-slate-400">Home dashboard only (no forms/downloads)</td>
-                        </tr>
-                        {(Object.keys(ADSTERRA_PUBLISHER_CODES.banners) as AdsterraBannerSize[]).map((sizeKey) => {
-                          const spec = ADSTERRA_PUBLISHER_CODES.banners[sizeKey];
-                          const ready = isBannerSizeConfigured(sizeKey);
-                          return (
-                            <tr key={sizeKey}>
-                              <td className="py-2.5 px-4 font-semibold text-white">
-                                Standard Banner · {spec.label}
-                              </td>
-                              <td className="py-2.5 px-4 font-mono tabular-nums text-slate-300">
-                                {spec.width} × {spec.height}
-                              </td>
-                              <td className="py-2.5 px-4 font-mono text-cyan-400">
-                                {adBannerEnabled ? 'ON' : 'OFF'}
-                              </td>
-                              <td className="py-2.5 px-4">
-                                <span className={ready ? 'text-emerald-400 font-semibold' : 'text-amber-300'}>
-                                  {ready ? 'Configured' : 'Not Configured'}
-                                </span>
-                              </td>
-                              <td className="py-2.5 px-4 text-slate-400">{spec.placementContext}</td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-
-                {/* Live / Test Placement Previews Inside Admin */}
-                <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-6 space-y-5">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-4">
-                    <div>
-                      <h3 className="text-sm font-bold text-white">
-                        Placement Preview ({adMode} MODE)
-                      </h3>
-                      <p className="text-xs text-slate-400 mt-0.5">
-                        Inspect Standard Display Banner sizes and Native Banner layout without leaving the Admin Console.
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5 bg-[#080B16] p-1 rounded-lg border border-slate-800">
-                      {(['728x90', '468x60', '320x50', '300x250'] as AdsterraBannerSize[]).map((sz) => (
-                        <button
-                          key={sz}
-                          type="button"
-                          onClick={() => setAdPreviewBannerSize(sz)}
-                          className={`px-2.5 py-1 rounded text-[11px] font-mono font-semibold cursor-pointer ${
-                            adPreviewBannerSize === sz
-                              ? 'bg-cyan-500 text-slate-950'
-                              : 'text-slate-400 hover:text-white'
-                          }`}
-                        >
-                          {sz.replace('x', '×')}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {adBannerEnabled ? (
-                    <AdsterraDisplayBanner
-                      size={adPreviewBannerSize}
-                      placement={`admin-preview-${adPreviewBannerSize}`}
-                      isAdminPreview
-                    />
-                  ) : (
-                    <div className="p-4 rounded-xl bg-[#080B16] border border-slate-800 text-xs text-slate-400 text-center">
-                      Standard Display Banner is currently disabled. Enable it above to preview {adPreviewBannerSize.replace('x', '×')}.
-                    </div>
-                  )}
-
-                  {adNativeEnabled ? (
-                    <AdsterraNativeBanner placement="admin-preview-native" isAdminPreview />
-                  ) : (
-                    <div className="p-4 rounded-xl bg-[#080B16] border border-slate-800 text-xs text-slate-400 text-center">
-                      Native Banner is currently disabled. Enable it above to preview the native grid.
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* VIEW 4: DATABASE CONNECTION, COLLAPSIBLE SQL SCHEMA & QUOTAS */}
+            {/* VIEW 4: DATABASE CONNECTION & COLLAPSIBLE SQL SCHEMA */}
             {activeTab === 'database' && (
               <div className="space-y-6">
                 {/* Database Schema Connection & Hidden-by-Default SQL Viewer */}
@@ -2346,7 +2106,7 @@ export const AdminDashboard: React.FC = () => {
                         Supabase Database Schema & Website Connection
                       </h2>
                       <p className="text-xs text-slate-400">
-                        Click <strong>Connect Database Schema</strong> to bind the frontend, backend, database tables, and admin dashboard together so every registered user and tool action saves to the database and reflects here.
+                        Click <strong>Connect Database Schema</strong> to bind the frontend, backend, database tables, and admin dashboard together so every registered user, settings update, and tool action saves to the database and reflects here.
                       </p>
                     </div>
 
@@ -2456,11 +2216,396 @@ export const AdminDashboard: React.FC = () => {
                     </div>
                   )}
                 </div>
+              </div>
+            )}
 
-                {/* Platform Upload Quotas */}
+            {/* VIEW 5: UNIFIED SETTINGS MANAGEMENT PAGE (ADVERTISING, QUOTAS & ADMIN CREDENTIALS) */}
+            {activeTab === 'settings' && (
+              <div className="space-y-6">
+                {/* 1. Advertising & Adsterra Settings */}
+                <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-6 space-y-6">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
+                    <div>
+                      <h2 className="text-base font-bold text-white">
+                        Advertising & Adsterra Controls
+                      </h2>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Independently switch Native Banner Ads and Standard Display Banner Ads between TEST and LIVE, enable or disable each format, inspect publisher readiness, and preview placements.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
+                      {adHasOverrides && (
+                        <button
+                          type="button"
+                          disabled={isSavingAdSettings}
+                          onClick={async () => {
+                            const res = await resetAdOverrides();
+                            if (res.success) {
+                              addToast('info', 'Advertising settings reset', 'Restored backend/environment defaults.');
+                            } else {
+                              addToast('error', 'Reset failed', res.error);
+                            }
+                          }}
+                          className="px-3.5 py-1.5 rounded-lg bg-[#080B16] hover:bg-slate-800 text-cyan-300 border border-slate-700 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          {isSavingAdSettings ? 'Saving...' : 'Reset to Env Defaults'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Independent Format Mode & Activation Cards */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    {/* 1A. Native Banner Controls */}
+                    <div className="p-4 rounded-xl bg-[#080B16] border border-slate-800 space-y-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-xs font-bold text-white">Native Banner Ads</h3>
+                          <p className="text-[11px] text-slate-400">
+                            Below Recent Projects &amp; Jobs across tools &amp; dashboard
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`font-mono text-[11px] font-bold ${
+                              nativeMode === 'LIVE' ? 'text-emerald-400' : 'text-amber-300'
+                            }`}
+                          >
+                            {nativeMode}
+                          </span>
+                          <span className="text-slate-600">|</span>
+                          <span
+                            className={`font-mono text-[11px] font-bold ${
+                              adNativeEnabled ? 'text-cyan-400' : 'text-slate-500'
+                            }`}
+                          >
+                            {adNativeEnabled ? 'ENABLED' : 'DISABLED'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={isSavingAdSettings}
+                          onClick={async () => {
+                            const res = await setNativeMode('TEST');
+                            if (res.success) {
+                              addToast('info', 'Native Banner set to TEST MODE', 'Simulated native grid shown with zero external scripts.');
+                            } else {
+                              addToast('error', 'Failed to switch Native Banner mode', res.error);
+                            }
+                          }}
+                          className={`py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                            nativeMode === 'TEST'
+                              ? 'bg-amber-400 text-slate-950'
+                              : 'bg-[#0F172A] text-slate-300 border border-slate-800 hover:text-white'
+                          }`}
+                        >
+                          Native TEST MODE
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSavingAdSettings}
+                          onClick={async () => {
+                            const res = await setNativeMode('LIVE');
+                            if (!res.success) {
+                              addToast('error', 'Failed to switch Native Banner mode', res.error);
+                              return;
+                            }
+                            if (!adNativeConfigured) {
+                              addToast(
+                                'warning',
+                                'Native LIVE MODE saved (Code Pending)',
+                                'Insert your real Native Banner script at [NATIVE BANNER ADSTERRA PUBLISHER CODE] in src/config/adsterra.ts.'
+                              );
+                            } else {
+                              addToast('success', 'Native Banner LIVE MODE active', 'Configured Native Banner script is now active.');
+                            }
+                          }}
+                          className={`py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                            nativeMode === 'LIVE'
+                              ? 'bg-emerald-500 text-slate-950'
+                              : 'bg-[#0F172A] text-slate-300 border border-slate-800 hover:text-white'
+                          }`}
+                        >
+                          Native LIVE MODE
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isSavingAdSettings}
+                        onClick={async () => {
+                          const nextState = !adNativeEnabled;
+                          const res = await setAdNativeEnabled(nextState);
+                          if (res.success) {
+                            addToast('info', `Native Banner ${nextState ? 'enabled' : 'disabled'}`);
+                          } else {
+                            addToast('error', 'Failed to update Native Banner setting', res.error);
+                          }
+                        }}
+                        className={`w-full py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                          adNativeEnabled
+                            ? 'bg-cyan-500 hover:bg-cyan-400 text-slate-950'
+                            : 'bg-[#0F172A] hover:bg-slate-800 text-slate-300 border border-slate-700'
+                        }`}
+                      >
+                        {adNativeEnabled ? 'Disable Native Banner' : 'Enable Native Banner'}
+                      </button>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 pt-1 border-t border-slate-800/80">
+                        <span>
+                          Publisher code:{' '}
+                          <span className={adNativeConfigured ? 'text-emerald-400 font-semibold' : 'text-amber-300'}>
+                            {adNativeConfigured ? 'Configured' : 'Not Configured'}
+                          </span>
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-500">
+                          ADSTERRA_NATIVE_MODE / _ENABLED
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* 1B. Standard Display Banner Controls */}
+                    <div className="p-4 rounded-xl bg-[#080B16] border border-slate-800 space-y-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-xs font-bold text-white">Standard Display Banner Ads</h3>
+                          <p className="text-[11px] text-slate-400">
+                            Responsive showcase positioned above the website footer
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`font-mono text-[11px] font-bold ${
+                              bannerMode === 'LIVE' ? 'text-emerald-400' : 'text-amber-300'
+                            }`}
+                          >
+                            {bannerMode}
+                          </span>
+                          <span className="text-slate-600">|</span>
+                          <span
+                            className={`font-mono text-[11px] font-bold ${
+                              adBannerEnabled ? 'text-cyan-400' : 'text-slate-500'
+                            }`}
+                          >
+                            {adBannerEnabled ? 'ENABLED' : 'DISABLED'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={isSavingAdSettings}
+                          onClick={async () => {
+                            const res = await setBannerMode('TEST');
+                            if (res.success) {
+                              addToast('info', 'Standard Banner set to TEST MODE', 'Simulated banner preview shown with zero external scripts.');
+                            } else {
+                              addToast('error', 'Failed to switch Standard Banner mode', res.error);
+                            }
+                          }}
+                          className={`py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                            bannerMode === 'TEST'
+                              ? 'bg-amber-400 text-slate-950'
+                              : 'bg-[#0F172A] text-slate-300 border border-slate-800 hover:text-white'
+                          }`}
+                        >
+                          Banner TEST MODE
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSavingAdSettings}
+                          onClick={async () => {
+                            const res = await setBannerMode('LIVE');
+                            if (!res.success) {
+                              addToast('error', 'Failed to switch Standard Banner mode', res.error);
+                              return;
+                            }
+                            if (!adBannerConfigured) {
+                              addToast(
+                                'warning',
+                                'Banner LIVE MODE saved (Code Pending)',
+                                'Insert your real Standard Banner script at [STANDARD BANNER ADSTERRA PUBLISHER CODE] in src/config/adsterra.ts.'
+                              );
+                            } else {
+                              addToast('success', 'Standard Banner LIVE MODE active', 'Configured display banner slots are now active.');
+                            }
+                          }}
+                          className={`py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                            bannerMode === 'LIVE'
+                              ? 'bg-emerald-500 text-slate-950'
+                              : 'bg-[#0F172A] text-slate-300 border border-slate-800 hover:text-white'
+                          }`}
+                        >
+                          Banner LIVE MODE
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isSavingAdSettings}
+                        onClick={async () => {
+                          const nextState = !adBannerEnabled;
+                          const res = await setAdBannerEnabled(nextState);
+                          if (res.success) {
+                            addToast('info', `Standard Banner ${nextState ? 'enabled' : 'disabled'}`);
+                          } else {
+                            addToast('error', 'Failed to update Standard Banner setting', res.error);
+                          }
+                        }}
+                        className={`w-full py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                          adBannerEnabled
+                            ? 'bg-cyan-500 hover:bg-cyan-400 text-slate-950'
+                            : 'bg-[#0F172A] hover:bg-slate-800 text-slate-300 border border-slate-700'
+                        }`}
+                      >
+                        {adBannerEnabled ? 'Disable Standard Banner' : 'Enable Standard Banner'}
+                      </button>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 pt-1 border-t border-slate-800/80">
+                        <span>
+                          Publisher code:{' '}
+                          <span className={adBannerConfigured ? 'text-emerald-400 font-semibold' : 'text-amber-300'}>
+                            {adBannerConfigured ? 'Configured' : 'Not Configured'}
+                          </span>
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-500">
+                          ADSTERRA_BANNER_MODE / _ENABLED
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {adSettingsUpdatedAt && (
+                    <p className="text-[11px] text-slate-400 font-mono tabular-nums">
+                      Last saved: {formatDateTime(adSettingsUpdatedAt)}
+                      {adHasOverrides ? ' · Admin Settings override active' : ` · Env defaults: Native ${adEnvDefaults.nativeMode}/${adEnvDefaults.nativeEnabled ? 'ON' : 'OFF'}, Banner ${adEnvDefaults.bannerMode}/${adEnvDefaults.bannerEnabled ? 'ON' : 'OFF'}`}
+                    </p>
+                  )}
+
+                  {/* Configured Ad Codes Readiness Table (Admin Only) */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-xs font-bold text-slate-200">
+                        Configured Advertising Codes (Admin Only)
+                      </h3>
+                      <span className="text-[11px] text-slate-400">
+                        Never exposed to ordinary website visitors
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto border border-slate-800 rounded-xl">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-[#080B16] text-slate-400 border-b border-slate-800">
+                          <tr>
+                            <th className="py-2.5 px-4">Ad Format / Placement</th>
+                            <th className="py-2.5 px-4">Mode &amp; Status</th>
+                            <th className="py-2.5 px-4">Dimensions</th>
+                            <th className="py-2.5 px-4">Publisher Code</th>
+                            <th className="py-2.5 px-4">Placement Policy</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/80">
+                          <tr>
+                            <td className="py-2.5 px-4 font-semibold text-white">Native Banner</td>
+                            <td className="py-2.5 px-4 font-mono text-cyan-400">
+                              {nativeMode} · {adNativeEnabled ? 'ON' : 'OFF'}
+                            </td>
+                            <td className="py-2.5 px-4 font-mono text-slate-300">Responsive Grid (1/page)</td>
+                            <td className="py-2.5 px-4">
+                              <span className={adNativeConfigured ? 'text-emerald-400 font-semibold' : 'text-amber-300'}>
+                                {adNativeConfigured ? 'Configured' : 'Not Configured'}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-4 text-slate-400">
+                              Below Recent Projects &amp; Jobs on all tool pages &amp; Home dashboard
+                            </td>
+                          </tr>
+                          {(Object.keys(ADSTERRA_PUBLISHER_CODES.banners) as AdsterraBannerSize[]).map((sizeKey) => {
+                            const spec = ADSTERRA_PUBLISHER_CODES.banners[sizeKey];
+                            const ready = isBannerSizeConfigured(sizeKey);
+                            return (
+                              <tr key={sizeKey}>
+                                <td className="py-2.5 px-4 font-semibold text-white">
+                                  Standard Banner · {spec.label}
+                                </td>
+                                <td className="py-2.5 px-4 font-mono text-cyan-400">
+                                  {bannerMode} · {adBannerEnabled ? 'ON' : 'OFF'}
+                                </td>
+                                <td className="py-2.5 px-4 font-mono tabular-nums text-slate-300">
+                                  {spec.width} × {spec.height}
+                                </td>
+                                <td className="py-2.5 px-4">
+                                  <span className={ready ? 'text-emerald-400 font-semibold' : 'text-amber-300'}>
+                                    {ready ? 'Configured' : 'Not Configured'}
+                                  </span>
+                                </td>
+                                <td className="py-2.5 px-4 text-slate-400">{spec.placementContext}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  {/* Interactive Placement Previews Inside Settings */}
+                  <div className="pt-2 border-t border-slate-800 space-y-5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <h3 className="text-sm font-bold text-white">
+                          Advertisement Placement Previews (Native: {nativeMode} · Banner: {bannerMode})
+                        </h3>
+                        <p className="text-xs text-slate-400 mt-0.5">
+                          Preview Standard Display Banner sizes and Native Banner output directly inside Settings.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 bg-[#080B16] p-1 rounded-lg border border-slate-800">
+                        {(['728x90', '468x60', '320x50', '300x250'] as AdsterraBannerSize[]).map((sz) => (
+                          <button
+                            key={sz}
+                            type="button"
+                            onClick={() => setAdPreviewBannerSize(sz)}
+                            className={`px-2.5 py-1 rounded text-[11px] font-mono font-semibold cursor-pointer ${
+                              adPreviewBannerSize === sz
+                                ? 'bg-cyan-500 text-slate-950'
+                                : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {sz.replace('x', '×')}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {adBannerEnabled ? (
+                      <AdsterraDisplayBanner
+                        size={adPreviewBannerSize}
+                        placement={`admin-preview-${adPreviewBannerSize}`}
+                        isAdminPreview
+                      />
+                    ) : (
+                      <div className="p-4 rounded-xl bg-[#080B16] border border-slate-800 text-xs text-slate-400 text-center">
+                        Standard Banner Ads are disabled. Enable Standard Banner Ads above to preview {adPreviewBannerSize.replace('x', '×')}.
+                      </div>
+                    )}
+
+                    {adNativeEnabled ? (
+                      <AdsterraNativeBanner placement="admin-preview-native" isAdminPreview />
+                    ) : (
+                      <div className="p-4 rounded-xl bg-[#080B16] border border-slate-800 text-xs text-slate-400 text-center">
+                        Native Banner Ads are disabled. Enable Native Banner Ads above to preview the native grid.
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* 2. Platform Upload Quotas */}
                 {renderUploadQuotasCard()}
 
-                {/* Change Admin Dashboard Password Setting */}
+                {/* 3. Admin Account Credentials (Username & Password) */}
                 {renderAdminPasswordSettingsCard()}
               </div>
             )}

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import {
   ADSTERRA_PUBLISHER_CODES,
   AdsterraBannerSize,
@@ -13,22 +13,27 @@ import { AdsterraBannerTestPreview } from './AdsterraBannerTestPreview';
 interface AdsterraDisplayBannerProps {
   size?: AdsterraResponsiveVariant;
   placement?: string;
+  label?: 'Sponsored' | 'Advertisement';
   isAdminPreview?: boolean;
   className?: string;
 }
 
 export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
   size = 'responsive',
-  placement = 'dashboard-banner',
+  placement = 'site-footer-banner',
+  label = 'Advertisement',
   isAdminPreview = false,
   className = '',
 }) => {
+  const instanceId = useId();
   const { activeTool } = useApp();
   const {
-    mode,
+    bannerMode,
     bannerEnabled,
     isBannerSizeConfigured,
     isRouteAllowedForAds,
+    acquireBannerSlot,
+    releaseBannerSlot,
     registerInjectedScript,
     unregisterInjectedScript,
     reportSlotBlocked,
@@ -41,9 +46,24 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
   });
 
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const [hasSlotOwnership, setHasSlotOwnership] = useState(true);
   const [isBlockedOrFailed, setIsBlockedOrFailed] = useState(false);
 
   const routePermitted = isAdminPreview || isRouteAllowedForAds(activeTool);
+
+  // Enforce max 1 Standard Display Banner in public page areas simultaneously (prevents duplicates & window.atOptions collisions)
+  useEffect(() => {
+    if (isAdminPreview) {
+      setHasSlotOwnership(true);
+      return;
+    }
+    if (!routePermitted || !bannerEnabled) return;
+    const acquired = acquireBannerSlot(instanceId);
+    setHasSlotOwnership(acquired);
+    return () => {
+      releaseBannerSlot(instanceId);
+    };
+  }, [isAdminPreview, routePermitted, bannerEnabled, instanceId, acquireBannerSlot, releaseBannerSlot]);
 
   // Sync responsive dimension cleanly when viewport crosses desktop/tablet/mobile thresholds
   useEffect(() => {
@@ -70,7 +90,13 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
     const slotKey = `banner:${placement}:${resolvedSize}`;
     setIsBlockedOrFailed(false);
 
-    if (mode !== 'LIVE' || !bannerEnabled || !sizeConfigured || !routePermitted) {
+    if (
+      bannerMode !== 'LIVE' ||
+      !bannerEnabled ||
+      !sizeConfigured ||
+      !routePermitted ||
+      !hasSlotOwnership
+    ) {
       unregisterInjectedScript(slotKey);
       if (mountRef.current) {
         mountRef.current.innerHTML = '';
@@ -126,10 +152,11 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
       }
     };
   }, [
-    mode,
+    bannerMode,
     bannerEnabled,
     sizeConfigured,
     routePermitted,
+    hasSlotOwnership,
     placement,
     resolvedSize,
     spec.key,
@@ -142,12 +169,12 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
     reportSlotBlocked,
   ]);
 
-  if (!routePermitted || !bannerEnabled) {
+  if (!routePermitted || !bannerEnabled || !hasSlotOwnership) {
     return null;
   }
 
   // TEST MODE: never load Adsterra publisher scripts
-  if (mode === 'TEST') {
+  if (bannerMode === 'TEST') {
     return (
       <AdsterraBannerTestPreview
         size={resolvedSize}
@@ -167,17 +194,19 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
         mode="LIVE"
         placement={placement}
         formatLabel={`Standard Banner (${spec.label})`}
-        dimensionsLabel={`${spec.width} × ${spec.height} px · Not Configured`}
+        dimensionsLabel={`${spec.width} × ${spec.height} px · Code Pending`}
         minHeightPx={spec.height}
-        liveLabel="Advertisement"
+        liveLabel={label}
         className={className}
       >
         <div className="text-center space-y-1 py-2">
           <p className="text-xs font-semibold text-amber-300">
-            LIVE Mode Ready — Standard Banner ({resolvedSize}) Script Pending
+            LIVE Mode Active — Standard Banner ({resolvedSize}) Publisher Code Pending
           </p>
           <p className="text-[11px] text-slate-400">
-            Insert your <code className="font-mono text-cyan-300">{resolvedSize}</code> key & invoke URL in <code className="font-mono text-cyan-300">src/config/adsterra.ts</code> and set <code className="font-mono text-cyan-300">VITE_ADSTERRA_BANNER_CODE_CONFIGURED=true</code>.
+            Insert your <code className="font-mono text-cyan-300">{resolvedSize}</code> parameters at{' '}
+            <code className="font-mono text-cyan-300">[STANDARD BANNER ADSTERRA PUBLISHER CODE]</code> inside{' '}
+            <code className="font-mono text-cyan-300">src/config/adsterra.ts</code>.
           </p>
         </div>
       </AdsterraAdContainer>
@@ -196,7 +225,7 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
       formatLabel={`Standard Banner (${spec.label})`}
       dimensionsLabel={`${spec.width} × ${spec.height} px`}
       minHeightPx={spec.height}
-      liveLabel="Advertisement"
+      liveLabel={label}
       className={className}
     >
       {isBlockedOrFailed && isAdminPreview ? (

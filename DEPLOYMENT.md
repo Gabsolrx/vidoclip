@@ -79,6 +79,10 @@ You can either click **New -> Blueprint** in Render (it automatically reads `ren
    | `ADDITIONAL_ALLOWED_ORIGINS` | Optional comma-separated extra origins (e.g., Vercel preview URLs or custom domains) |
    | `ADMIN_USERNAME` | Optional admin login username (or configure username + password together on `/admin` during initial setup) |
    | `ADMIN_PASSCODE` | Optional strong admin password (or configure it once from the `/admin` setup screen) |
+   | `ADSTERRA_NATIVE_MODE` | `TEST` or `LIVE` — controls Adsterra Native Banner independently (defaults to `TEST` if missing/invalid) |
+   | `ADSTERRA_NATIVE_ENABLED` | `true` or `false` — enables/disables Native Banner ads (defaults to `false` if missing/invalid) |
+   | `ADSTERRA_BANNER_MODE` | `TEST` or `LIVE` — controls Adsterra Standard Display Banner independently (defaults to `TEST` if missing/invalid) |
+   | `ADSTERRA_BANNER_ENABLED` | `true` or `false` — enables/disables Standard Display Banner ads (defaults to `false` if missing/invalid) |
    | `SUPABASE_URL` | From Step 1 |
    | `SUPABASE_SERVICE_ROLE_KEY` | From Step 1 (`service_role` key) |
    | `SUPABASE_ANON_KEY` | From Step 1 (`anon` key) |
@@ -114,14 +118,14 @@ You can either click **New -> Blueprint** in Render (it automatically reads `ren
    - **Root Directory**: `./` (leave as repository root)
    - **Build Command**: `npm run build`
    - **Output Directory**: `dist`
-4. Open **Environment Variables** and add these public frontend variables:
+4. Open **Environment Variables** and add your public frontend variable:
    - **Name**: `VITE_API_URL`
      **Value**: `https://vidoclip-backend.onrender.com` *(your exact Render URL from Step 3, with NO trailing slash and NO `/api`)*
-   - **Name**: `VITE_ADSTERRA_MODE` → `TEST` *(keeps simulated ad previews active with zero external scripts until you switch to `LIVE`)*
-   - **Name**: `VITE_ADSTERRA_NATIVE_ENABLED` → `true` *(or `false` to disable Native Banner placements)*
-   - **Name**: `VITE_ADSTERRA_BANNER_ENABLED` → `true` *(or `false` to disable Standard Banner placements)*
-   - **Name**: `VITE_ADSTERRA_NATIVE_CODE_CONFIGURED` → `false` *(set to `true` only after pasting your real Adsterra Native Banner script into `src/config/adsterra.ts`)*
-   - **Name**: `VITE_ADSTERRA_BANNER_CODE_CONFIGURED` → `false` *(set to `true` only after pasting your real Adsterra Standard Display Banner scripts into `src/config/adsterra.ts`)*
+   - *(Optional fallback only if you do not set `ADSTERRA_*` on Render)*:
+     - `VITE_ADSTERRA_NATIVE_MODE` → `TEST`
+     - `VITE_ADSTERRA_NATIVE_ENABLED` → `true`
+     - `VITE_ADSTERRA_BANNER_MODE` → `TEST`
+     - `VITE_ADSTERRA_BANNER_ENABLED` → `true`
    - **Environments**: Production, Preview, Development
 5. Click **Deploy**.
 6. Once deployed, copy your live Vercel URL, for example:
@@ -199,3 +203,39 @@ Because your Vercel frontend calls your Render backend across domains, Render mu
 | **`Cannot reach the Vidoclip backend server`** | Render Free instance is waking up from sleep, or `VITE_API_URL` is wrong | Wait 30–50 seconds and retry; verify `https://your-backend.onrender.com/health` returns `200 OK`. |
 | **Large video upload/compression fails on Render Free** | Render Free provides 512 MB RAM and shorter request limits on heavy FFmpeg transcodes | Keep uploaded videos smaller or use high-speed browser presets where available. |
 | **Generated AI image URL returns 404 after Render restart** | `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` not set or `supabase_schema.sql` storage bucket not created | Ensure `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` are set on Render and run `supabase_schema.sql` in Supabase SQL Editor. |
+
+---
+
+## Step 10: Adsterra Advertising Configuration Guide (Native + Standard Banner)
+
+Vidoclip supports **two independent Adsterra ad formats** across the site without interrupting creative tools, forms, uploads, downloads, `/auth`, or `/admin`:
+
+1. **Native Banner (`AdsterraNativeBanner`)**: Appears immediately **below Recent Projects & Jobs** on tool pages and on the Home dashboard.
+2. **Standard Display Banner (`AdsterraDisplayBanner`)**: Appears cleanly **above the website footer** across eligible pages (adapts to `728×90` desktop, `468×60` tablet, `320×50` mobile).
+
+### Exact Environment Variables
+
+Configure these in **Render** (recommended primary runtime control via `/api/platform/config`) **or** in **Vercel** (`VITE_` prefix) if backend ad variables are left unset:
+
+| Render Backend Secret | Optional Vercel Fallback | Valid Values | Default When Missing/Invalid |
+| :--- | :--- | :--- | :--- |
+| `ADSTERRA_NATIVE_MODE` | `VITE_ADSTERRA_NATIVE_MODE` | `TEST` or `LIVE` | `TEST` |
+| `ADSTERRA_NATIVE_ENABLED` | `VITE_ADSTERRA_NATIVE_ENABLED` | `true` or `false` | `false` (disabled) |
+| `ADSTERRA_BANNER_MODE` | `VITE_ADSTERRA_BANNER_MODE` | `TEST` or `LIVE` | `TEST` |
+| `ADSTERRA_BANNER_ENABLED` | `VITE_ADSTERRA_BANNER_ENABLED` | `true` or `false` | `false` (disabled) |
+
+> **Important:** You still need to configure these variables yourself in your hosting dashboard (Render / Vercel); they are not pre-configured remotely by this repository. Any missing or unrecognized value defaults strictly to `TEST` mode and disabled (`false`) advertising.
+
+### Common Operations
+
+- **Enable simulated TEST previews right away**:
+  Set `ADSTERRA_NATIVE_MODE=TEST`, `ADSTERRA_NATIVE_ENABLED=true`, `ADSTERRA_BANNER_MODE=TEST`, `ADSTERRA_BANNER_ENABLED=true` on Render (or via `/admin` -> **Settings**).
+- **Switch ONLY Native Banner or ONLY Standard Banner to `LIVE`**:
+  1. Paste your real Adsterra script values at `[NATIVE BANNER ADSTERRA PUBLISHER CODE]` and/or `[STANDARD BANNER ADSTERRA PUBLISHER CODE]` inside `src/config/adsterra.ts` and redeploy the Vercel frontend so the publisher parameters are compiled into the frontend bundle.
+  2. Set `ADSTERRA_NATIVE_MODE=LIVE` (while leaving `ADSTERRA_BANNER_MODE=TEST`) or vice versa — each format stays completely independent.
+- **Disable either format independently**:
+  Set `ADSTERRA_NATIVE_ENABLED=false` or `ADSTERRA_BANNER_ENABLED=false` (or toggle it directly in `/admin` -> **Settings**).
+- **When Redeploy / Restart is Required**:
+  - **Changing `ADSTERRA_*` on Render**: Triggers/requires a Render restart or manual deploy; Vercel does **not** need to be rebuilt.
+  - **Changing `VITE_ADSTERRA_*` or editing publisher codes in `src/config/adsterra.ts`**: Requires a **Vercel Redeploy** because Vite bakes `VITE_*` variables and frontend source code at build time.
+  - **Changing settings inside `/admin` -> Settings**: Saves immediately to Supabase `platform_settings` and updates live visitors without rebuilding Vercel or restarting Render.

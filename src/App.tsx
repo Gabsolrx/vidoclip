@@ -1,7 +1,7 @@
 import React from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { AdsterraProvider } from './context/AdsterraContext';
-import { AdsterraManager } from './components/ads/AdsterraManager';
+import { AdsterraManager, AdsterraPlacement } from './components/ads/AdsterraManager';
 import { Header } from './components/common/Header';
 import { Footer } from './components/common/Footer';
 import { ToastContainer } from './components/common/ToastContainer';
@@ -101,6 +101,17 @@ const MainRouter: React.FC = () => {
           </>
         )}
       </main>
+
+      {!isProtectedWithoutAuth && activeTool !== 'auth' && activeTool !== 'login' && (
+        <AdsterraPlacement
+          type="banner"
+          placement="site-footer-banner"
+          size="responsive"
+          label="Advertisement"
+          className="max-w-7xl mx-auto w-full px-4 sm:px-6 lg:px-8"
+          adClassName="mt-6"
+        />
+      )}
 
       <Footer />
       <ToastContainer />

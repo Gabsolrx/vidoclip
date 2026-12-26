@@ -7,7 +7,7 @@ import { downloadMediaJob } from '../../services/mediaStorage';
 import socialDownloaderImg from '../../assets/images/social_video_downloader_1796246235237.jpg';
 import aiVideoGenImg from '../../assets/images/ai_video_generator_1796244203662.jpg';
 import aiImageToVideoImg from '../../assets/images/ai_image_to_video_1796244203449.jpg';
-import { AdsterraDisplayBanner, AdsterraNativeBanner } from '../ads/AdsterraManager';
+import { AdsterraPlacement } from '../ads/AdsterraManager';
 
 export const HomePage: React.FC = () => {
   const { navigateTo, jobs, removeJob, clearJobs, addToast } = useApp();
@@ -251,9 +251,6 @@ export const HomePage: React.FC = () => {
             </div>
           </div>
         </section>
-
-        {/* RESPONSIVE STANDARD DISPLAY BANNER (BELOW TOOL NAVIGATION, AWAY FROM CONTROLS) */}
-        <AdsterraDisplayBanner size="responsive" placement="home-below-nav" />
 
         {/* SECTION C: POPULAR AI & MEDIA TOOLS */}
         <section className="space-y-6">
@@ -609,8 +606,12 @@ export const HomePage: React.FC = () => {
           )}
         </section>
 
-        {/* SINGLE NATIVE BANNER AD BLOCK (BETWEEN DASHBOARD SECTIONS) */}
-        <AdsterraNativeBanner placement="home-between-sections" />
+        {/* SINGLE NATIVE BANNER AD BLOCK (BELOW DASHBOARD RECENT PROJECTS & JOBS) */}
+        <AdsterraPlacement
+          type="native"
+          placement="home-below-recent"
+          label="Sponsored"
+        />
 
         {/* SECTION E: EXPLORE BY CATEGORY */}
         <section className="space-y-4">

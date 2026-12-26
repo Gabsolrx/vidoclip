@@ -25,6 +25,14 @@ services:
         sync: false
       - key: ADMIN_PASSCODE
         sync: false
+      - key: ADSTERRA_NATIVE_MODE
+        sync: false
+      - key: ADSTERRA_NATIVE_ENABLED
+        sync: false
+      - key: ADSTERRA_BANNER_MODE
+        sync: false
+      - key: ADSTERRA_BANNER_ENABLED
+        sync: false
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY

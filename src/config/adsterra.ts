@@ -23,35 +23,41 @@ export interface AdsterraNativeCodeConfig {
 }
 
 export interface AdsterraEnvDefaults {
-  mode: AdsterraMode;
+  nativeMode: AdsterraMode;
   nativeEnabled: boolean;
+  bannerMode: AdsterraMode;
   bannerEnabled: boolean;
-  nativeCodeConfiguredFlag: boolean;
-  bannerCodeConfiguredFlag: boolean;
 }
 
-export interface AdsterraAdminOverrides {
-  mode?: AdsterraMode;
-  nativeEnabled?: boolean;
-  bannerEnabled?: boolean;
+export interface AdsterraPublicConfig {
+  nativeMode: AdsterraMode;
+  nativeEnabled: boolean;
+  bannerMode: AdsterraMode;
+  bannerEnabled: boolean;
 }
 
-const ADMIN_OVERRIDES_STORAGE_KEY = 'vidoclip_adsterra_admin_overrides';
+export interface AdsterraServerSettings extends AdsterraPublicConfig {
+  overridden?: boolean;
+  updatedAt?: string | null;
+}
 
 /**
- * Approved page routes where non-intrusive ads may appear.
- * Ads MUST NEVER appear on generator/editor tools, downloads, auth, projects, or public admin routes.
+ * Approved page routes where non-intrusive Vidoclip ads may mount
+ * ONLY inside safe peripheral zones (below Recent Projects & Jobs, or above website Footer).
+ * Ads MUST NEVER mount inside tool forms, upload areas, AI previews, timelines, or auth/admin routes.
  */
-export const ADSTERRA_ALLOWED_ROUTES = new Set<string>(['home', 'all-tools']);
-
-/**
- * Explicitly blocked routes where no ad markup or scripts may ever mount.
- */
-export const ADSTERRA_BLOCKED_ROUTES = new Set<string>([
-  'admin',
-  'auth',
-  'login',
+export const ADSTERRA_ALLOWED_ROUTES = new Set<string>([
+  'home',
+  'all-tools',
   'projects',
+  'pricing',
+  'faq',
+  'about',
+  'contact',
+  'terms',
+  'privacy',
+  'dmca',
+  'copyright',
   'ai-video-creator',
   'ai-image-studio',
   'ai-image-editor',
@@ -67,15 +73,41 @@ export const ADSTERRA_BLOCKED_ROUTES = new Set<string>([
 ]);
 
 /**
- * Parse boolean VITE_ environment flags with safe defaults.
+ * Routes where Native Banner placement below Recent Projects & Jobs is appropriate.
  */
-function parseEnvBoolean(raw: unknown, defaultValue: boolean): boolean {
+export const ADSTERRA_NATIVE_ROUTES = new Set<string>([
+  'home',
+  'ai-video-creator',
+  'ai-image-studio',
+  'ai-image-editor',
+  'bg-remover',
+  'ai-writer-audio',
+  'video-compressor',
+  'image-compressor',
+  'image-editor',
+  'video-downloader',
+  'converter',
+  'media-converter',
+  'social-resizer',
+]);
+
+/**
+ * Explicitly blocked routes where no ad markup or scripts may ever mount.
+ */
+export const ADSTERRA_BLOCKED_ROUTES = new Set<string>([
+  'admin',
+  'auth',
+  'login',
+]);
+
+/**
+ * Strict boolean environment parser.
+ * Missing or unrecognized values default safely to `false` (disabled advertising).
+ */
+export function parseStrictEnvBoolean(raw: unknown): boolean {
   if (typeof raw === 'boolean') return raw;
-  if (typeof raw !== 'string') return defaultValue;
-  const normalized = raw.trim().toLowerCase();
-  if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true;
-  if (normalized === 'false' || normalized === '0' || normalized === 'no') return false;
-  return defaultValue;
+  if (typeof raw !== 'string') return false;
+  return raw.trim().toLowerCase() === 'true';
 }
 
 /**
@@ -90,16 +122,16 @@ export function normalizeAdsterraMode(raw: unknown): AdsterraMode {
 }
 
 /**
- * Read immutable environment defaults injected by Vite / Vercel at build time.
+ * Read independent Native & Banner environment defaults injected by Vite / Vercel at build time.
+ * Missing or invalid settings default strictly to TEST mode and disabled (`false`).
  */
 export function getAdsterraEnvDefaults(): AdsterraEnvDefaults {
   const env = (import.meta as unknown as { env?: Record<string, unknown> }).env || {};
   return {
-    mode: normalizeAdsterraMode(env.VITE_ADSTERRA_MODE),
-    nativeEnabled: parseEnvBoolean(env.VITE_ADSTERRA_NATIVE_ENABLED, true),
-    bannerEnabled: parseEnvBoolean(env.VITE_ADSTERRA_BANNER_ENABLED, true),
-    nativeCodeConfiguredFlag: parseEnvBoolean(env.VITE_ADSTERRA_NATIVE_CODE_CONFIGURED, false),
-    bannerCodeConfiguredFlag: parseEnvBoolean(env.VITE_ADSTERRA_BANNER_CODE_CONFIGURED, false),
+    nativeMode: normalizeAdsterraMode(env.VITE_ADSTERRA_NATIVE_MODE),
+    nativeEnabled: parseStrictEnvBoolean(env.VITE_ADSTERRA_NATIVE_ENABLED),
+    bannerMode: normalizeAdsterraMode(env.VITE_ADSTERRA_BANNER_MODE),
+    bannerEnabled: parseStrictEnvBoolean(env.VITE_ADSTERRA_BANNER_ENABLED),
   };
 }
 
@@ -107,14 +139,15 @@ export function getAdsterraEnvDefaults(): AdsterraEnvDefaults {
  * ============================================================================
  * ADSTERRA PUBLISHER SCRIPT INSERTION POINTS (LIVE MODE ONLY)
  * ============================================================================
- * Leave blank until your Adsterra publisher tags are approved and ready.
- * Never invent keys, container IDs, or URLs.
+ * Leave fields empty until your Adsterra publisher tags are approved and ready.
+ * Never invent publisher IDs, zone keys, script URLs, or tracking parameters.
+ * Never store complete publisher scripts in environment variables.
  *
  * When ready for LIVE MODE:
- * 1. Insert your exact Adsterra Native Banner parameters under `ADSTERRA_PUBLISHER_CODES.native`.
- * 2. Insert your exact Adsterra Display Banner `key` and `invokeSrc` per slot under `ADSTERRA_PUBLISHER_CODES.banners`.
- * 3. Set VITE_ADSTERRA_NATIVE_CODE_CONFIGURED=true / VITE_ADSTERRA_BANNER_CODE_CONFIGURED=true
- *    and VITE_ADSTERRA_MODE=LIVE in Vercel Environment Variables, then redeploy.
+ * 1. Insert your Native Banner parameters under `ADSTERRA_PUBLISHER_CODES.native`.
+ * 2. Insert your Standard Display Banner `key` & `invokeSrc` under `ADSTERRA_PUBLISHER_CODES.banners`.
+ * 3. Configure ADSTERRA_NATIVE_MODE=LIVE / ADSTERRA_BANNER_MODE=LIVE (and *_ENABLED=true)
+ *    in Render Secrets or Admin Settings -> Advertising Controls.
  * ============================================================================
  */
 export const ADSTERRA_PUBLISHER_CODES: {
@@ -122,7 +155,7 @@ export const ADSTERRA_PUBLISHER_CODES: {
   banners: Record<AdsterraBannerSize, AdsterraBannerDimensionSpec>;
 } = {
   native: {
-    /* [INSERT ACTUAL ADSTERRA NATIVE BANNER SCRIPT HERE] */
+    /* [NATIVE BANNER ADSTERRA PUBLISHER CODE] */
     containerId: '',
     scriptSrc: '',
     async: true,
@@ -134,8 +167,8 @@ export const ADSTERRA_PUBLISHER_CODES: {
       width: 728,
       height: 90,
       label: 'Desktop Leaderboard',
-      placementContext: 'Desktop primary content header & navigation rail',
-      /* [INSERT ACTUAL ADSTERRA STANDARD BANNER SCRIPT HERE] - 728x90 */
+      placementContext: 'Desktop footer showcase (above website footer)',
+      /* [STANDARD BANNER ADSTERRA PUBLISHER CODE] - 728x90 */
       key: '',
       invokeSrc: '',
       params: {},
@@ -145,8 +178,8 @@ export const ADSTERRA_PUBLISHER_CODES: {
       width: 468,
       height: 60,
       label: 'Medium Banner',
-      placementContext: 'Tablet & compact desktop viewport',
-      /* [INSERT ACTUAL ADSTERRA STANDARD BANNER SCRIPT HERE] - 468x60 */
+      placementContext: 'Tablet footer showcase (above website footer)',
+      /* [STANDARD BANNER ADSTERRA PUBLISHER CODE] - 468x60 */
       key: '',
       invokeSrc: '',
       params: {},
@@ -156,8 +189,8 @@ export const ADSTERRA_PUBLISHER_CODES: {
       width: 320,
       height: 50,
       label: 'Mobile Banner',
-      placementContext: 'Mobile viewport below tool navigation',
-      /* [INSERT ACTUAL ADSTERRA STANDARD BANNER SCRIPT HERE] - 320x50 */
+      placementContext: 'Mobile footer showcase (above website footer)',
+      /* [STANDARD BANNER ADSTERRA PUBLISHER CODE] - 320x50 */
       key: '',
       invokeSrc: '',
       params: {},
@@ -167,8 +200,8 @@ export const ADSTERRA_PUBLISHER_CODES: {
       width: 300,
       height: 250,
       label: 'Medium Rectangle',
-      placementContext: 'Balanced card / secondary slot',
-      /* [INSERT ACTUAL ADSTERRA STANDARD BANNER SCRIPT HERE] - 300x250 */
+      placementContext: 'Admin preview & balanced rectangular slot',
+      /* [STANDARD BANNER ADSTERRA PUBLISHER CODE] - 300x250 */
       key: '',
       invokeSrc: '',
       params: {},
@@ -179,7 +212,13 @@ export const ADSTERRA_PUBLISHER_CODES: {
 function isValidHttpUrl(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return false;
-  if (trimmed.includes('INSERT ACTUAL ADSTERRA')) return false;
+  if (
+    trimmed.includes('NATIVE BANNER ADSTERRA') ||
+    trimmed.includes('STANDARD BANNER ADSTERRA') ||
+    trimmed.includes('INSERT ACTUAL ADSTERRA')
+  ) {
+    return false;
+  }
   return trimmed.startsWith('https://') || trimmed.startsWith('//');
 }
 
@@ -198,54 +237,6 @@ export function getConfiguredBannerSizes(): AdsterraBannerSize[] {
   return (Object.keys(ADSTERRA_PUBLISHER_CODES.banners) as AdsterraBannerSize[]).filter((size) =>
     hasBannerPublisherScript(size)
   );
-}
-
-export function loadAdsterraAdminOverrides(): AdsterraAdminOverrides {
-  if (typeof window === 'undefined') return {};
-  try {
-    const raw = window.localStorage.getItem(ADMIN_OVERRIDES_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const overrides: AdsterraAdminOverrides = {};
-    if (parsed.mode === 'TEST' || parsed.mode === 'LIVE') {
-      overrides.mode = parsed.mode;
-    }
-    if (typeof parsed.nativeEnabled === 'boolean') {
-      overrides.nativeEnabled = parsed.nativeEnabled;
-    }
-    if (typeof parsed.bannerEnabled === 'boolean') {
-      overrides.bannerEnabled = parsed.bannerEnabled;
-    }
-    return overrides;
-  } catch {
-    return {};
-  }
-}
-
-export function saveAdsterraAdminOverrides(overrides: AdsterraAdminOverrides): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (
-      overrides.mode === undefined &&
-      overrides.nativeEnabled === undefined &&
-      overrides.bannerEnabled === undefined
-    ) {
-      window.localStorage.removeItem(ADMIN_OVERRIDES_STORAGE_KEY);
-      return;
-    }
-    window.localStorage.setItem(ADMIN_OVERRIDES_STORAGE_KEY, JSON.stringify(overrides));
-  } catch {
-    // Ignore storage access errors
-  }
-}
-
-export function clearAdsterraAdminOverrides(): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.removeItem(ADMIN_OVERRIDES_STORAGE_KEY);
-  } catch {
-    // Ignore storage access errors
-  }
 }
 
 export function resolveBannerSizeForViewport(viewportWidth: number): AdsterraBannerSize {

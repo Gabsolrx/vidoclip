@@ -70,6 +70,8 @@ import {
   connectDatabaseSchemaWithWebsite,
   getPlatformLimits,
   updatePlatformLimits,
+  getPlatformAdSettings,
+  updatePlatformAdSettings,
   verifyAdminCredentials,
   updateAdminPasscode,
   isCustomAdminPasscodeSet,
@@ -987,6 +989,7 @@ async function startServer() {
           ...CONFIG,
           ...configSummary.limits,
         },
+        advertising: configSummary.advertising,
         isDatabaseConnected: configSummary.isDatabaseConnected,
         supabaseConfigured: sbSummary.configured,
         supabaseConnected: configSummary.supabaseConnected,
@@ -1197,6 +1200,7 @@ async function startServer() {
           ...CONFIG,
           ...adminData.limits,
         },
+        advertising: getPlatformAdSettings(),
         recentJobs: serverStats.recentJobs.slice(0, 15),
       });
     } catch (err) {
@@ -1223,6 +1227,58 @@ async function startServer() {
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update limits' });
+    }
+  });
+
+  app.post('/api/admin/advertising', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const resetToDefaults = body.resetToDefaults === true;
+
+      if (!resetToDefaults) {
+        if (body.mode !== undefined && body.mode !== 'TEST' && body.mode !== 'LIVE') {
+          res.status(400).json({ error: 'Invalid advertising mode. Allowed values are TEST or LIVE.' });
+          return;
+        }
+        if (body.nativeMode !== undefined && body.nativeMode !== 'TEST' && body.nativeMode !== 'LIVE') {
+          res.status(400).json({ error: 'Invalid nativeMode. Allowed values are TEST or LIVE.' });
+          return;
+        }
+        if (body.bannerMode !== undefined && body.bannerMode !== 'TEST' && body.bannerMode !== 'LIVE') {
+          res.status(400).json({ error: 'Invalid bannerMode. Allowed values are TEST or LIVE.' });
+          return;
+        }
+        if (body.nativeEnabled !== undefined && typeof body.nativeEnabled !== 'boolean') {
+          res.status(400).json({ error: 'nativeEnabled must be a boolean.' });
+          return;
+        }
+        if (body.bannerEnabled !== undefined && typeof body.bannerEnabled !== 'boolean') {
+          res.status(400).json({ error: 'bannerEnabled must be a boolean.' });
+          return;
+        }
+      }
+
+      const updated = updatePlatformAdSettings({
+        resetToDefaults,
+        mode: body.mode === 'LIVE' ? 'LIVE' : body.mode === 'TEST' ? 'TEST' : undefined,
+        nativeMode:
+          body.nativeMode === 'LIVE' ? 'LIVE' : body.nativeMode === 'TEST' ? 'TEST' : undefined,
+        bannerMode:
+          body.bannerMode === 'LIVE' ? 'LIVE' : body.bannerMode === 'TEST' ? 'TEST' : undefined,
+        nativeEnabled: typeof body.nativeEnabled === 'boolean' ? body.nativeEnabled : undefined,
+        bannerEnabled: typeof body.bannerEnabled === 'boolean' ? body.bannerEnabled : undefined,
+      });
+      const syncedToSupabase = await syncPlatformSettingsToSupabase({ strict: true });
+
+      res.json({
+        success: true,
+        advertising: updated,
+        syncedToSupabase,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to update advertising settings',
+      });
     }
   });
 

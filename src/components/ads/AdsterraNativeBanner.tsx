@@ -7,22 +7,24 @@ import { AdsterraNativeTestPreview } from './AdsterraNativeTestPreview';
 
 interface AdsterraNativeBannerProps {
   placement?: string;
+  label?: 'Sponsored' | 'Advertisement';
   isAdminPreview?: boolean;
   className?: string;
 }
 
 export const AdsterraNativeBanner: React.FC<AdsterraNativeBannerProps> = ({
-  placement = 'dashboard-native',
+  placement = 'tools-below-recent-jobs',
+  label = 'Sponsored',
   isAdminPreview = false,
   className = '',
 }) => {
   const instanceId = useId();
   const { activeTool } = useApp();
   const {
-    mode,
+    nativeMode,
     nativeEnabled,
     nativeConfigured,
-    isRouteAllowedForAds,
+    isRouteAllowedForNative,
     acquireNativeSlot,
     releaseNativeSlot,
     registerInjectedScript,
@@ -34,9 +36,9 @@ export const AdsterraNativeBanner: React.FC<AdsterraNativeBannerProps> = ({
   const [hasSlotOwnership, setHasSlotOwnership] = useState(true);
   const [isBlockedOrFailed, setIsBlockedOrFailed] = useState(false);
 
-  const routePermitted = isAdminPreview || isRouteAllowedForAds(activeTool);
+  const routePermitted = isAdminPreview || isRouteAllowedForNative(activeTool);
 
-  // Enforce max 1 native advertising block per page simultaneously (outside admin preview)
+  // Enforce max 1 Native Banner block on any page simultaneously (outside admin preview)
   useEffect(() => {
     if (isAdminPreview) {
       setHasSlotOwnership(true);
@@ -50,13 +52,13 @@ export const AdsterraNativeBanner: React.FC<AdsterraNativeBannerProps> = ({
     };
   }, [isAdminPreview, routePermitted, nativeEnabled, instanceId, acquireNativeSlot, releaseNativeSlot]);
 
-  // LIVE MODE script injection (only runs when mode === 'LIVE', enabled, configured, and permitted)
+  // LIVE MODE script injection (only runs when nativeMode === 'LIVE', enabled, configured, and permitted)
   useEffect(() => {
     const slotKey = `native:${placement}`;
     setIsBlockedOrFailed(false);
 
     if (
-      mode !== 'LIVE' ||
+      nativeMode !== 'LIVE' ||
       !nativeEnabled ||
       !nativeConfigured ||
       !routePermitted ||
@@ -115,7 +117,7 @@ export const AdsterraNativeBanner: React.FC<AdsterraNativeBannerProps> = ({
       }
     };
   }, [
-    mode,
+    nativeMode,
     nativeEnabled,
     nativeConfigured,
     routePermitted,
@@ -131,11 +133,11 @@ export const AdsterraNativeBanner: React.FC<AdsterraNativeBannerProps> = ({
   }
 
   // TEST MODE: never load real scripts, show simulated Native Banner preview
-  if (mode === 'TEST') {
+  if (nativeMode === 'TEST') {
     return <AdsterraNativeTestPreview placement={placement} className={className} />;
   }
 
-  // LIVE MODE: if publisher script is not configured yet
+  // LIVE MODE: if publisher script is not inserted yet
   if (!nativeConfigured) {
     if (!isAdminPreview) {
       return null;
@@ -145,17 +147,19 @@ export const AdsterraNativeBanner: React.FC<AdsterraNativeBannerProps> = ({
         mode="LIVE"
         placement={placement}
         formatLabel="Native Banner"
-        dimensionsLabel="Code Not Configured"
+        dimensionsLabel="Code Pending"
         minHeightPx={96}
-        liveLabel="Sponsored"
+        liveLabel={label}
         className={className}
       >
         <div className="text-center space-y-1 py-2">
           <p className="text-xs font-semibold text-amber-300">
-            LIVE Mode Ready — Native Banner Script Pending
+            LIVE Mode Active — Native Banner Publisher Code Pending
           </p>
           <p className="text-[11px] text-slate-400">
-            Insert your Adsterra Native script in <code className="font-mono text-cyan-300">src/config/adsterra.ts</code> and set <code className="font-mono text-cyan-300">VITE_ADSTERRA_NATIVE_CODE_CONFIGURED=true</code>.
+            Insert your real Adsterra Native Banner parameters at{' '}
+            <code className="font-mono text-cyan-300">[NATIVE BANNER ADSTERRA PUBLISHER CODE]</code> inside{' '}
+            <code className="font-mono text-cyan-300">src/config/adsterra.ts</code>.
           </p>
         </div>
       </AdsterraAdContainer>
@@ -172,7 +176,7 @@ export const AdsterraNativeBanner: React.FC<AdsterraNativeBannerProps> = ({
       mode="LIVE"
       placement={placement}
       formatLabel="Native Banner"
-      liveLabel="Sponsored"
+      liveLabel={label}
       minHeightPx={110}
       className={className}
     >

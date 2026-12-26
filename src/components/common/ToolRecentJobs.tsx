@@ -2,12 +2,13 @@ import React from 'react';
 import { useApp } from '../../context/AppContext';
 import { formatBytes } from '../../services/videoProcessor';
 import { downloadMediaJob } from '../../services/mediaStorage';
+import { AdsterraPlacement } from '../ads/AdsterraManager';
 
 export const ToolRecentJobs: React.FC = () => {
   const { jobs, removeJob, clearJobs, navigateTo, addToast } = useApp();
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pb-12 pt-4 font-[Poppins]">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pb-8 pt-4 font-[Poppins]">
       <div className="bg-[#121A2D] border border-slate-800 rounded-3xl p-5 sm:p-6 space-y-4 shadow-xl">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3.5">
           <div>
@@ -99,6 +100,14 @@ export const ToolRecentJobs: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Primary Native Banner Placement — immediately below Recent Projects & Jobs across tool pages */}
+      <AdsterraPlacement
+        type="native"
+        placement="tools-below-recent-jobs"
+        label="Sponsored"
+        adClassName="mt-8"
+      />
     </div>
   );
 };
