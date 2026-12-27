@@ -506,6 +506,34 @@ export const AdminDashboard: React.FC = () => {
         setIsAuthenticated(true);
         addToast('success', 'Administrator account configured', 'Admin console is now configured and unlocked.');
       } else {
+        if (res.status === 409) {
+          setNeedsAdminSetup(false);
+          setNeedsAdminUsernameSetup(false);
+          setSetupConfirmInput('');
+          apiFetch('/api/platform/config')
+            .then((cfgRes) => (cfgRes.ok ? cfgRes.json() : null))
+            .then((cfg) => {
+              if (!cfg) return;
+              if (typeof cfg.isCustomAdminPasscode === 'boolean') {
+                setIsCustomPasscodeActive(cfg.isCustomAdminPasscode);
+              }
+              if (typeof cfg.needsAdminSetup === 'boolean') {
+                setNeedsAdminSetup(cfg.needsAdminSetup);
+              }
+              if (typeof cfg.needsAdminUsernameSetup === 'boolean') {
+                setNeedsAdminUsernameSetup(cfg.needsAdminUsernameSetup);
+              }
+              if (typeof cfg.isEnvAdminUsernameLocked === 'boolean') {
+                setIsEnvAdminUsernameLocked(cfg.isEnvAdminUsernameLocked);
+              }
+              if (typeof cfg.isEnvAdminPasscodeLocked === 'boolean') {
+                setIsEnvAdminPasscodeLocked(cfg.isEnvAdminPasscodeLocked);
+              }
+            })
+            .catch(() => {
+              // Ignore config refresh error
+            });
+        }
         const msg = payload?.error || 'Could not configure administrator credentials.';
         setAuthError(msg);
         addToast('error', 'Setup failed', msg);
@@ -1354,6 +1382,13 @@ export const AdminDashboard: React.FC = () => {
                   ? 'Save Username & Unlock Console'
                   : 'Create Admin Account & Unlock'}
               </button>
+              {needsAdminUsernameSetup && (
+                <div className="p-3 rounded-xl bg-[#080B16] border border-cyan-500/25 text-[11px] text-slate-300 leading-relaxed">
+                  <span className="font-semibold text-cyan-300">Forgot your earlier password?</span>{' '}
+                  Set both <code className="text-cyan-300 font-mono">ADMIN_USERNAME</code> and{' '}
+                  <code className="text-cyan-300 font-mono">ADMIN_PASSCODE</code> in Render Environment Variables (or AI Studio Secrets) to override the older saved password immediately.
+                </div>
+              )}
             </form>
           ) : (
             <form onSubmit={handleLogin} className="space-y-4">
