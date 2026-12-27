@@ -7,7 +7,7 @@ import {
   AdsterraServerSettings,
 } from '../../config/adsterra';
 import { AdsterraDisplayBanner, AdsterraNativeBanner } from '../ads/AdsterraManager';
-import { apiFetch, setCsrfToken } from '../../config/api';
+import { apiFetch, setAdminToken, setCsrfToken } from '../../config/api';
 
 interface RegisteredUserRecord {
   id: string;
@@ -257,6 +257,7 @@ export const AdminDashboard: React.FC = () => {
   const [setupConfirmInput, setSetupConfirmInput] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [isCustomPasscodeActive, setIsCustomPasscodeActive] = useState(false);
   const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
   const [needsAdminUsernameSetup, setNeedsAdminUsernameSetup] = useState(false);
@@ -331,6 +332,10 @@ export const AdminDashboard: React.FC = () => {
           setCsrfToken(authStatus.csrfToken);
         }
         if (authStatus?.admin?.authenticated) {
+          if (typeof authStatus.adminToken === 'string' && authStatus.adminToken) {
+            setAdminToken(authStatus.adminToken);
+          }
+          setAuthError(null);
           setIsAuthenticated(true);
           if (typeof authStatus.admin.username === 'string' && authStatus.admin.username) {
             setAuthenticatedAdminUsername(authStatus.admin.username);
@@ -359,8 +364,10 @@ export const AdminDashboard: React.FC = () => {
     try {
       const res = await apiFetch('/api/admin/dashboard');
       if (res.status === 401) {
+        setAdminToken(null);
         setIsAuthenticated(false);
         setData(null);
+        setAuthError('Your administrator session could not be verified or has expired. Please sign in again.');
         return;
       }
       if (!res.ok) throw new Error('Failed to load admin dashboard data');
@@ -468,6 +475,7 @@ export const AdminDashboard: React.FC = () => {
       }
     }
 
+    setAuthError(null);
     setIsLoggingIn(true);
     try {
       const res = await apiFetch('/api/admin/setup', {
@@ -488,18 +496,24 @@ export const AdminDashboard: React.FC = () => {
         } else if (nextUsername) {
           setAuthenticatedAdminUsername(nextUsername);
         }
+        if (payload?.adminToken) setAdminToken(payload.adminToken);
         if (payload?.csrfToken) setCsrfToken(payload.csrfToken);
         setAdminUsernameInput('');
         setPinInput('');
         setSetupConfirmInput('');
         setShowLoginPassword(false);
+        setAuthError(null);
         setIsAuthenticated(true);
         addToast('success', 'Administrator account configured', 'Admin console is now configured and unlocked.');
       } else {
-        addToast('error', 'Setup failed', payload?.error || 'Could not configure administrator credentials.');
+        const msg = payload?.error || 'Could not configure administrator credentials.';
+        setAuthError(msg);
+        addToast('error', 'Setup failed', msg);
       }
-    } catch {
-      addToast('error', 'Unable to save administrator credentials');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to save administrator credentials';
+      setAuthError(msg);
+      addToast('error', 'Setup failed', msg);
     } finally {
       setIsLoggingIn(false);
     }
@@ -510,14 +524,17 @@ export const AdminDashboard: React.FC = () => {
     const cleanedUsername = adminUsernameInput.trim();
     const cleanedPasscode = pinInput.trim();
     if (!cleanedUsername) {
+      setAuthError('Please enter your administrator username.');
       addToast('error', 'Username required', 'Please enter your administrator username.');
       return;
     }
     if (!cleanedPasscode) {
+      setAuthError('Please enter your administrator password.');
       addToast('error', 'Password required', 'Please enter your administrator password.');
       return;
     }
 
+    setAuthError(null);
     setIsLoggingIn(true);
     try {
       const res = await apiFetch('/api/admin/login', {
@@ -540,10 +557,12 @@ export const AdminDashboard: React.FC = () => {
         } else {
           setAuthenticatedAdminUsername(cleanedUsername);
         }
+        if (payload?.adminToken) setAdminToken(payload.adminToken);
         if (payload?.csrfToken) setCsrfToken(payload.csrfToken);
         setAdminUsernameInput('');
         setPinInput('');
         setShowLoginPassword(false);
+        setAuthError(null);
         setIsAuthenticated(true);
         addToast('success', 'Admin console unlocked');
       } else {
@@ -553,14 +572,20 @@ export const AdminDashboard: React.FC = () => {
         if (payload?.needsAdminUsernameSetup) {
           setNeedsAdminUsernameSetup(true);
         }
-        addToast(
-          'error',
-          'Authentication failed',
-          payload?.error || 'Invalid administrator username or password.'
-        );
+        if (typeof payload?.isEnvAdminUsernameLocked === 'boolean') {
+          setIsEnvAdminUsernameLocked(payload.isEnvAdminUsernameLocked);
+        }
+        if (typeof payload?.isEnvAdminPasscodeLocked === 'boolean') {
+          setIsEnvAdminPasscodeLocked(payload.isEnvAdminPasscodeLocked);
+        }
+        const msg = payload?.error || 'Invalid administrator username or password.';
+        setAuthError(msg);
+        addToast('error', 'Authentication failed', msg);
       }
-    } catch {
-      addToast('error', 'Unable to verify administrator credentials');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to verify administrator credentials';
+      setAuthError(msg);
+      addToast('error', 'Authentication failed', msg);
     } finally {
       setIsLoggingIn(false);
     }
@@ -617,6 +642,9 @@ export const AdminDashboard: React.FC = () => {
         return;
       }
 
+      if (payload.adminToken) {
+        setAdminToken(payload.adminToken);
+      }
       if (payload.csrfToken) {
         setCsrfToken(payload.csrfToken);
       }
@@ -643,6 +671,8 @@ export const AdminDashboard: React.FC = () => {
     } catch {
       // Proceed locking the UI even if network fails
     }
+    setAdminToken(null);
+    setAuthError(null);
     setIsAuthenticated(false);
     setAuthenticatedAdminUsername(null);
     setAdminUsernameInput('');
@@ -1199,8 +1229,8 @@ export const AdminDashboard: React.FC = () => {
 
   if (isCheckingSession) {
     return (
-      <div className="min-h-screen bg-[#080B16] flex items-center justify-center px-4 py-12 font-[Poppins]">
-        <div className="w-full max-w-md bg-[#0F172A] rounded-2xl p-8 border border-slate-800 text-center space-y-2">
+      <div className="min-h-screen w-full overflow-x-hidden bg-[#080B16] flex items-center justify-center px-4 py-12 font-[Poppins]">
+        <div className="w-full max-w-md min-w-0 bg-[#0F172A] rounded-2xl p-6 sm:p-8 border border-slate-800 text-center space-y-2">
           <p className="text-xs font-semibold text-cyan-400">Vidoclip Administration</p>
           <p className="text-sm text-slate-300">Verifying administrator session...</p>
         </div>
@@ -1211,8 +1241,8 @@ export const AdminDashboard: React.FC = () => {
   if (!isAuthenticated) {
     const isSetupFlow = needsAdminSetup || needsAdminUsernameSetup;
     return (
-      <div className="min-h-screen bg-[#080B16] flex items-center justify-center px-4 py-12 font-[Poppins]">
-        <div className="w-full max-w-md bg-[#0F172A] rounded-2xl p-8 border border-slate-800 space-y-6 shadow-2xl">
+      <div className="min-h-screen w-full overflow-x-hidden bg-[#080B16] flex items-center justify-center px-4 py-12 font-[Poppins]">
+        <div className="w-full max-w-md min-w-0 bg-[#0F172A] rounded-2xl p-6 sm:p-8 border border-slate-800 space-y-6 shadow-2xl">
           <div className="space-y-2">
             <div className="flex items-center gap-2.5 text-cyan-400">
               <svg className="w-5 h-5 shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24" aria-hidden="true">
@@ -1235,6 +1265,15 @@ export const AdminDashboard: React.FC = () => {
                 : 'Sign in with your administrator username and password to access platform analytics, user management, upload quotas, and database controls.'}
             </p>
           </div>
+
+          {authError && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200 leading-relaxed"
+            >
+              <span className="font-semibold text-rose-300">Sign-in error:</span> {authError}
+            </div>
+          )}
 
           {isSetupFlow ? (
             <form onSubmit={handleInitialSetup} className="space-y-4">
@@ -1364,6 +1403,16 @@ export const AdminDashboard: React.FC = () => {
               >
                 {isLoggingIn ? 'Signing In...' : 'Sign In to Admin Console'}
               </button>
+              {(isEnvAdminUsernameLocked || isEnvAdminPasscodeLocked) && (
+                <div className="p-3 rounded-xl bg-[#080B16] border border-cyan-500/25 text-[11px] text-slate-300 leading-relaxed">
+                  <span className="font-semibold text-cyan-300">Server Secret Active:</span>{' '}
+                  {isEnvAdminUsernameLocked && isEnvAdminPasscodeLocked
+                    ? 'Sign-in is controlled by ADMIN_USERNAME and ADMIN_PASSCODE in your backend Secrets / Render Environment Variables (overriding any password saved earlier in the console).'
+                    : isEnvAdminUsernameLocked
+                    ? 'Your username is controlled by ADMIN_USERNAME in your backend Secrets / Render Environment Variables.'
+                    : 'Your password is controlled by ADMIN_PASSCODE in your backend Secrets / Render Environment Variables (overriding any password saved earlier in the console).'}
+                </div>
+              )}
               <p className="text-[11px] text-slate-500 leading-relaxed">
                 Restricted administrator portal protected by server-side credential verification{isCustomPasscodeActive ? ' and signed HTTP-only sessions' : ''}.
               </p>

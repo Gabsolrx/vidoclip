@@ -79,6 +79,8 @@ import {
   needsAdminUsernameSetup,
   setupInitialAdminPasscode,
   getEffectiveAdminUsername,
+  isEnvAdminUsernameLocked,
+  isEnvAdminPasscodeLocked,
 } from './src/server/supabaseStore';
 
 // App Configuration & Environment Limits
@@ -253,6 +255,18 @@ interface SessionPayload {
   exp: number;
 }
 
+function signAdminBearerToken(username?: string): string {
+  const payload: SessionPayload = {
+    role: 'admin',
+    sub: 'admin',
+    ...(username ? { username } : {}),
+    exp: Date.now() + ADMIN_SESSION_TTL_MS,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
 function getActiveAdminFromSession(req: Request): SessionPayload | null {
   const adminSess = req.session?.admin;
   if (!adminSess?.authenticated) return null;
@@ -374,11 +388,19 @@ function resolveCookiePolicyForRequest(req: Request): {
   const requestHost = (req.get('host') || '').toLowerCase();
   const originIsCrossHost = Boolean(originHeader && requestHost && !originHeader.includes(requestHost));
   const isCrossOriginFrontend = hasCrossOriginFrontendConfigured(requestHost);
+  const isEmbeddedCloudPreview = requestHost.endsWith('.run.app');
 
   let sameSite: 'lax' | 'none' | 'strict' = 'lax';
   if (envSameSite === 'strict' || envSameSite === 'lax' || envSameSite === 'none') {
     sameSite = envSameSite === 'none' && !https ? 'lax' : envSameSite;
-  } else if (https && (isCrossOriginFrontend || originIsCrossHost || secFetchSite === 'cross-site' || secFetchDest === 'iframe')) {
+  } else if (
+    https &&
+    (isCrossOriginFrontend ||
+      originIsCrossHost ||
+      isEmbeddedCloudPreview ||
+      secFetchSite === 'cross-site' ||
+      secFetchDest === 'iframe')
+  ) {
     sameSite = 'none';
   }
 
@@ -682,7 +704,7 @@ function logStartupEnvironmentReadiness(
   const missingImportant: string[] = [];
   if (!sbSummary.configured) missingImportant.push('SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY');
   if (!process.env.FRONTEND_URL?.trim() && IS_PRODUCTION) missingImportant.push('FRONTEND_URL');
-  if (!process.env.ADMIN_PASSCODE?.trim()) missingImportant.push('ADMIN_PASSCODE');
+  if (!isEnvAdminPasscodeLocked()) missingImportant.push('ADMIN_PASSCODE');
 
   if (missingImportant.length > 0) {
     console.warn(`[Config] Optional or deployment env vars not set: ${missingImportant.join(', ')}`);
@@ -955,6 +977,9 @@ async function startServer() {
         // Non-fatal if session store write fails transiently
       }
 
+      const effectiveAdminUsername = activeAdminCtx
+        ? activeAdminCtx.username || getEffectiveAdminUsername() || undefined
+        : undefined;
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         authenticated: Boolean(activeUser || activeAdminCtx),
@@ -962,9 +987,10 @@ async function startServer() {
         admin: activeAdminCtx
           ? {
               authenticated: true,
-              username: activeAdminCtx.username || getEffectiveAdminUsername() || undefined,
+              username: effectiveAdminUsername,
             }
           : { authenticated: false },
+        ...(activeAdminCtx ? { adminToken: signAdminBearerToken(effectiveAdminUsername) } : {}),
         csrfToken,
       });
     } catch (err) {
@@ -1000,8 +1026,8 @@ async function startServer() {
         isCustomAdminPasscode: isCustomAdminPasscodeSet(),
         needsAdminSetup: needsAdminSetup(),
         needsAdminUsernameSetup: needsAdminUsernameSetup(),
-        isEnvAdminUsernameLocked: Boolean((process.env.ADMIN_USERNAME || '').trim()),
-        isEnvAdminPasscodeLocked: Boolean((process.env.ADMIN_PASSCODE || '').trim()),
+        isEnvAdminUsernameLocked: isEnvAdminUsernameLocked(),
+        isEnvAdminPasscodeLocked: isEnvAdminPasscodeLocked(),
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load platform config' });
@@ -1044,6 +1070,7 @@ async function startServer() {
         success: true,
         authenticated: true,
         username: effectiveUsername,
+        adminToken: signAdminBearerToken(effectiveUsername),
         csrfToken,
         isCustomAdminPasscode: true,
         needsAdminSetup: false,
@@ -1082,6 +1109,8 @@ async function startServer() {
       if (!valid) {
         res.status(401).json({
           authenticated: false,
+          isEnvAdminUsernameLocked: isEnvAdminUsernameLocked(),
+          isEnvAdminPasscodeLocked: isEnvAdminPasscodeLocked(),
           error: 'Invalid administrator username or password.',
         });
         return;
@@ -1099,6 +1128,7 @@ async function startServer() {
       res.json({
         authenticated: true,
         username: effectiveUsername,
+        adminToken: signAdminBearerToken(effectiveUsername),
         csrfToken,
         isCustomAdminPasscode: isCustomAdminPasscodeSet(),
         needsAdminSetup: false,
@@ -1151,6 +1181,7 @@ async function startServer() {
         success: true,
         message: result.message,
         username: effectiveUsername,
+        adminToken: signAdminBearerToken(effectiveUsername),
         csrfToken,
         syncedToSupabase,
         isCustomAdminPasscode: result.isCustomPasscode,
@@ -1190,8 +1221,8 @@ async function startServer() {
       res.json({
         ...adminData,
         adminUsername: getEffectiveAdminUsername(),
-        isEnvAdminUsernameLocked: Boolean((process.env.ADMIN_USERNAME || '').trim()),
-        isEnvAdminPasscodeLocked: Boolean((process.env.ADMIN_PASSCODE || '').trim()),
+        isEnvAdminUsernameLocked: isEnvAdminUsernameLocked(),
+        isEnvAdminPasscodeLocked: isEnvAdminPasscodeLocked(),
         supabaseStatus: {
           ...sbSummary,
           youtubeCookiesConfigured: hasYouTubeCookiesConfigured(),

@@ -113,16 +113,26 @@ export const PLATFORM_TOOLS_CATALOG: Array<{
 const DATA_DIR = resolveWritableDataDir();
 const STORE_FILE = path.join(DATA_DIR, 'admin_store.json');
 
+function cleanEnvSecretValue(raw?: string): string {
+  let val = (raw || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  while (
+    val.length >= 2 &&
+    ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
+  ) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
 function readEnvInsensitive(candidates: string[]): string {
-  const cleanVal = (raw?: string) => (raw || '').trim().replace(/^["']|["']$/g, '').trim();
   for (const name of candidates) {
-    const direct = cleanVal(process.env[name]);
+    const direct = cleanEnvSecretValue(process.env[name]);
     if (direct) return direct;
   }
   const upperCandidates = new Set(candidates.map((c) => c.toUpperCase()));
   for (const [k, v] of Object.entries(process.env)) {
     if (upperCandidates.has(k.toUpperCase())) {
-      const val = cleanVal(v);
+      const val = cleanEnvSecretValue(v);
       if (val) return val;
     }
   }
@@ -1206,11 +1216,19 @@ const DISALLOWED_ADMIN_PASSCODES = new Set([
 ]);
 
 function resolveEnvAdminUsername(): string {
-  return (process.env.ADMIN_USERNAME || '').trim();
+  return readEnvInsensitive(['ADMIN_USERNAME']);
 }
 
 function resolveEnvAdminPasscode(): string {
-  return (process.env.ADMIN_PASSCODE || '').trim();
+  return readEnvInsensitive(['ADMIN_PASSCODE']);
+}
+
+export function isEnvAdminUsernameLocked(): boolean {
+  return Boolean(resolveEnvAdminUsername());
+}
+
+export function isEnvAdminPasscodeLocked(): boolean {
+  return Boolean(resolveEnvAdminPasscode());
 }
 
 function isValidAdminUsername(username: string): boolean {

@@ -50,6 +50,7 @@ export function buildApiUrl(pathOrUrl: string): string {
 }
 
 let inMemoryCsrfToken: string | null = null;
+let inMemoryAdminToken: string | null = null;
 
 export function getCsrfToken(): string | null {
   return inMemoryCsrfToken;
@@ -57,6 +58,14 @@ export function getCsrfToken(): string | null {
 
 export function setCsrfToken(token: string | null): void {
   inMemoryCsrfToken = token && token.trim() ? token.trim() : null;
+}
+
+export function getAdminToken(): string | null {
+  return inMemoryAdminToken;
+}
+
+export function setAdminToken(token: string | null): void {
+  inMemoryAdminToken = token && token.trim() ? token.trim() : null;
 }
 
 export interface ApiFetchOptions extends RequestInit {
@@ -67,6 +76,7 @@ export interface ApiFetchOptions extends RequestInit {
  * Centralized fetch wrapper for Vidoclip frontend -> backend requests.
  * - Routes relative `/api/...` paths to `VITE_API_URL` when configured.
  * - Always sends HTTP-only session cookies via `credentials: 'include'`.
+ * - Attaches in-memory `Authorization: Bearer` token for `/api/admin/*` when available.
  * - Attaches in-memory `X-CSRF-Token` and `X-Requested-With` on mutating requests.
  * - Preserves `FormData` multipart boundaries (never forces `application/json`).
  * - Includes timeout handling and friendly cold-start / network error messages.
@@ -80,9 +90,16 @@ export async function apiFetch(pathOrUrl: string, options: ApiFetchOptions = {})
   const { timeoutMs = 120_000, signal, headers, body, credentials, method, ...rest } = options;
   const resolvedHeaders = new Headers(headers);
   const upperMethod = (method || 'GET').toUpperCase();
+  const cleanTarget = (pathOrUrl || '').trim();
+  const isAdminRoute =
+    cleanTarget.startsWith('/api/admin') || cleanTarget.includes('/api/admin/');
 
   if (body instanceof FormData) {
     resolvedHeaders.delete('Content-Type');
+  }
+
+  if (isAdminRoute && inMemoryAdminToken && !resolvedHeaders.has('Authorization')) {
+    resolvedHeaders.set('Authorization', `Bearer ${inMemoryAdminToken}`);
   }
 
   if (upperMethod !== 'GET' && upperMethod !== 'HEAD' && upperMethod !== 'OPTIONS') {

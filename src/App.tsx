@@ -54,8 +54,8 @@ const MainRouter: React.FC = () => {
 
   if (activeTool === 'admin') {
     return (
-      <div className="min-h-screen flex flex-col bg-[#080B16] text-[#F8FAFC] font-[Poppins,sans-serif] selection:bg-[#8B5CF6]/30 selection:text-[#22D3EE]">
-        <main className="flex-1">
+      <div className="min-h-screen w-full overflow-x-hidden flex flex-col bg-[#080B16] text-[#F8FAFC] font-[Poppins,sans-serif] selection:bg-[#8B5CF6]/30 selection:text-[#22D3EE]">
+        <main className="flex-1 w-full">
           <AdminDashboard />
         </main>
         <ToastContainer />
