@@ -1,4 +1,18 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import {
+  ArrowRight,
+  Clipboard,
+  Download,
+  ExternalLink,
+  Film,
+  ListVideo,
+  Loader2,
+  Music,
+  Play,
+  Share2,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { Platform, VideoAnalysisResult, VideoStreamOption } from '../../types/media';
 import { apiFetch } from '../../config/api';
@@ -23,6 +37,8 @@ interface ActiveDownloadState {
   mimeType?: string;
   errorMessage?: string;
 }
+
+type ResultTab = 'video' | 'audio' | 'playlist';
 
 function detectPlatformFromInput(raw: string): Platform | null {
   const lower = raw.toLowerCase();
@@ -52,22 +68,26 @@ function buildSafeDownloadName(title: string, quality: string, ext: string): str
   return `${base || 'vidoclip_video'}.${ext.replace(/^\./, '')}`;
 }
 
-function getStreamBadge(stream: VideoStreamOption): { label: string; isAudio: boolean; is4k: boolean } {
+function isAudioStream(stream: VideoStreamOption): boolean {
   const fmt = stream.format.toLowerCase();
-  const q = stream.quality.toLowerCase();
-  const isAudio =
-    stream.extension === 'mp3' ||
-    stream.extension === 'm4a' ||
-    (!fmt.includes('video') && !fmt.includes('mp4') && fmt.includes('audio'));
-  const is4k = q.includes('2160') || q.includes('4k');
-  if (isAudio) {
-    return { label: (stream.extension || 'AUD').toUpperCase(), isAudio: true, is4k: false };
+  const ext = (stream.extension || '').toLowerCase();
+  return ext === 'mp3' || ext === 'm4a' || ext === 'ogg' || ext === 'wav' || (!fmt.includes('video') && !fmt.includes('mp4') && fmt.includes('audio'));
+}
+
+function formatCompactStreamTitle(stream: VideoStreamOption): { primary: string; secondary: string } {
+  const ext = (stream.extension || (isAudioStream(stream) ? 'mp3' : 'mp4')).toLowerCase();
+  const q = stream.quality.trim();
+  const resMatch = q.match(/(2160|1440|1080|720|480|360|240|144)/);
+  if (!isAudioStream(stream) && resMatch) {
+    return {
+      primary: `${resMatch[1]}.${ext}`,
+      secondary: `${q} · ${stream.size}`,
+    };
   }
-  if (is4k) return { label: '4K', isAudio: false, is4k: true };
-  if (q.includes('1440')) return { label: '2K', isAudio: false, is4k: false };
-  if (q.includes('1080')) return { label: 'FHD', isAudio: false, is4k: false };
-  if (q.includes('720')) return { label: 'HD', isAudio: false, is4k: false };
-  return { label: (stream.extension || 'MP4').toUpperCase(), isAudio: false, is4k: false };
+  return {
+    primary: `${q}.${ext}`,
+    secondary: `${stream.format} · ${stream.size}`,
+  };
 }
 
 export const VideoDownloader: React.FC = () => {
@@ -77,8 +97,12 @@ export const VideoDownloader: React.FC = () => {
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [analysisResult, setAnalysisResult] = useState<VideoAnalysisResult | null>(null);
+  const [activeTab, setActiveTab] = useState<ResultTab>('video');
+  const [thumbFailed, setThumbFailed] = useState(false);
   const [downloads, setDownloads] = useState<Record<string, ActiveDownloadState>>({});
-  const [savedMediaMap, setSavedMediaMap] = useState<Record<string, { url: string; blob: Blob; mimeType: string; filename: string }>>({});
+  const [savedMediaMap, setSavedMediaMap] = useState<
+    Record<string, { url: string; blob: Blob; mimeType: string; filename: string }>
+  >({});
   const abortControllersRef = useRef<Record<string, AbortController>>({});
 
   const downloadedJobs = jobs.filter(
@@ -114,13 +138,27 @@ export const VideoDownloader: React.FC = () => {
   }, [downloadedJobs.length]);
 
   const platforms: { id: Platform; name: string; placeholder: string }[] = [
-    { id: 'youtube', name: 'YouTube', placeholder: 'https://www.youtube.com/watch?v=..., /shorts/..., or /playlist?list=...' },
-    { id: 'tiktok', name: 'TikTok', placeholder: 'https://www.tiktok.com/@user/video/...' },
-    { id: 'instagram', name: 'Instagram', placeholder: 'https://www.instagram.com/reel/... or /p/...' },
-    { id: 'facebook', name: 'Facebook', placeholder: 'https://www.facebook.com/watch/?v=...' },
-    { id: 'twitter', name: 'X / Twitter', placeholder: 'https://x.com/user/status/...' },
-    { id: 'direct', name: 'Any / Direct URL', placeholder: 'Paste any social video page or direct MP4/WebM link' },
+    { id: 'youtube', name: 'YouTube', placeholder: 'Paste your video link here (youtube.com, youtu.be, /shorts)' },
+    { id: 'tiktok', name: 'TikTok', placeholder: 'Paste TikTok link (tiktok.com/@user/video/...)' },
+    { id: 'instagram', name: 'Instagram', placeholder: 'Paste Instagram Reel or Post link' },
+    { id: 'facebook', name: 'Facebook', placeholder: 'Paste Facebook Watch or video link' },
+    { id: 'twitter', name: 'X / Twitter', placeholder: 'Paste X / Twitter status video link' },
+    { id: 'direct', name: 'Direct URL', placeholder: 'Paste any direct MP4, WebM, M4A, or MP3 link' },
   ];
+
+  const { videoStreams, audioStreams } = useMemo(() => {
+    const streams = analysisResult?.availableStreams || [];
+    const video: { stream: VideoStreamOption; idx: number }[] = [];
+    const audio: { stream: VideoStreamOption; idx: number }[] = [];
+    streams.forEach((stream, idx) => {
+      if (isAudioStream(stream)) {
+        audio.push({ stream, idx });
+      } else {
+        video.push({ stream, idx });
+      }
+    });
+    return { videoStreams: video, audioStreams: audio };
+  }, [analysisResult]);
 
   const handleUrlChange = (val: string) => {
     setUrlInput(val);
@@ -208,6 +246,7 @@ export const VideoDownloader: React.FC = () => {
     setIsAnalyzing(true);
     setAnalyzeError(null);
     setAnalysisResult(null);
+    setThumbFailed(false);
 
     try {
       const response = await apiFetch('/api/media/analyze', {
@@ -222,21 +261,39 @@ export const VideoDownloader: React.FC = () => {
         }),
       });
 
-      const data = await response.json().catch(() => ({}));
+      const data: VideoAnalysisResult & { error?: string } = await response.json().catch(() => ({} as any));
       if (!response.ok) {
         throw new Error(data.error || 'Failed to analyze media from this URL.');
       }
 
       setAnalysisResult(data);
       if (data.platform) {
-        setSelectedPlatform(data.platform);
+        setSelectedPlatform(data.platform as Platform);
       }
-      if (data.availableStreams && data.availableStreams.length > 0) {
-        addToast('success', 'Media streams ready', `Found ${data.availableStreams.length} downloadable formats.`);
+
+      const streams = data.availableStreams || [];
+      const hasVideo = streams.some((s) => !isAudioStream(s));
+      const hasAudio = streams.some((s) => isAudioStream(s));
+      if (hasVideo) {
+        setActiveTab('video');
+      } else if (hasAudio) {
+        setActiveTab('audio');
+      } else if (data.playlistItems && data.playlistItems.length > 0) {
+        setActiveTab('playlist');
+      } else {
+        setActiveTab('video');
+      }
+
+      if (streams.length > 0) {
+        addToast('success', 'Formats ready', `Found ${streams.length} downloadable formats.`);
       } else if (data.platform === 'youtube') {
-        addToast('info', 'YouTube video info loaded', 'Direct download is restricted for third-party YouTube videos. See official links below.');
+        addToast(
+          'info',
+          'YouTube info loaded',
+          'Direct download is restricted for third-party YouTube videos. Official links are below.'
+        );
       } else if (data.restrictionNotice) {
-        addToast('warning', 'Stream restricted', 'See notice below for details.');
+        addToast('warning', 'Stream restricted', 'See details below.');
       }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unable to retrieve video information.';
@@ -372,7 +429,11 @@ export const VideoDownloader: React.FC = () => {
           thumbnail: analysisResult?.thumbnail,
           status: 'completed',
         });
-        addToast('success', 'Saved to Downloaded Section & Device!', `Saved ${finalFilename} (${formatBytes(blob.size)}) to your device & gallery.`);
+        addToast(
+          'success',
+          'Saved to Downloaded Section & Device!',
+          `Saved ${finalFilename} (${formatBytes(blob.size)}) to your device & gallery.`
+        );
         return;
       }
 
@@ -433,7 +494,6 @@ export const VideoDownloader: React.FC = () => {
       const blob = new Blob(chunks, { type: contentType });
       const blobUrl = URL.createObjectURL(blob);
 
-      // Persist in IndexedDB + trigger device download + register in Saved Gallery / My Projects
       const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       await saveMediaBlob(jobId, blob, {
         filename: finalFilename,
@@ -447,7 +507,6 @@ export const VideoDownloader: React.FC = () => {
         [jobId]: { url: blobUrl, blob, mimeType: contentType, filename: finalFilename },
       }));
 
-      // Same-origin blob download — stays inside the app & saves directly to Downloads / Phone Gallery
       triggerDeviceSave(blobUrl, finalFilename);
 
       setDownloads((prev) => ({
@@ -501,29 +560,69 @@ export const VideoDownloader: React.FC = () => {
 
   const canUseWebShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
-  return (
-    <div className="max-w-5xl mx-auto px-4 py-8 sm:py-12 space-y-8 animate-in fade-in font-sans">
-      {/* Page Title */}
-      <div className="text-center space-y-3 max-w-3xl mx-auto">
-        <div className="inline-block px-3 py-1 rounded-full bg-[#8B5CF6]/15 border border-[#8B5CF6]/30 text-[#22D3EE] text-xs font-bold tracking-wide">
-          Direct Device Media Downloader • Up to 4K Ultra HD
-        </div>
-        <h1 className="text-3xl sm:text-4xl md:text-5xl font-black text-[#F8FAFC] tracking-tight">
-          Download Videos Directly to Your Device
-        </h1>
-        <p className="text-[#A6B2C8] text-base sm:text-lg leading-relaxed">
-          Paste any public link from YouTube, TikTok, Instagram, Facebook, X/Twitter, or direct video URLs and save up to 4K MP4 or MP3 files straight into your Downloads folder and phone Gallery.
-        </p>
-      </div>
+  const displayedStreams = activeTab === 'audio' ? audioStreams : videoStreams;
+  const hasPlaylist = Boolean(analysisResult?.playlistItems && analysisResult.playlistItems.length > 0);
+  const hasStreams = Boolean(analysisResult?.availableStreams && analysisResult.availableStreams.length > 0);
 
-      {/* Main Downloader Workspace Card */}
-      <div className="bg-[#121A2D] rounded-3xl p-6 sm:p-8 shadow-2xl border border-white/10 space-y-6">
-        {/* Platform Selection Chips */}
-        <div className="space-y-2">
-          <label className="text-xs font-bold uppercase tracking-wider text-[#A6B2C8]">
-            Select or Auto-Detect Source Platform
-          </label>
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2.5">
+  return (
+    <div className="max-w-4xl mx-auto px-4 py-8 sm:py-14 space-y-10 font-sans">
+      {/* Focused Hero Input Section */}
+      <section className="space-y-6">
+        <div className="text-center space-y-2.5 max-w-2xl mx-auto">
+          <h1 className="text-3xl sm:text-4xl font-bold text-[#F8FAFC] tracking-tight">
+            Online Video Downloader
+          </h1>
+          <p className="text-sm sm:text-base text-[#A6B2C8] leading-relaxed">
+            Paste a public TikTok, Instagram, Facebook, X/Twitter, or direct media URL to save MP4 or MP3 straight to your device, or inspect public YouTube links.
+          </p>
+        </div>
+
+        {/* Single High-Contrast Input Box + Attached Right Submit Button */}
+        <form onSubmit={handleAnalyze} className="max-w-2xl mx-auto space-y-3">
+          <div className="flex items-center gap-1.5 rounded-xl bg-white p-1.5 shadow-xl shadow-black/30 ring-1 ring-white/20 focus-within:ring-2 focus-within:ring-[#22D3EE] transition-shadow">
+            <input
+              type="url"
+              value={urlInput}
+              onChange={(e) => handleUrlChange(e.target.value)}
+              placeholder={platforms.find((p) => p.id === selectedPlatform)?.placeholder}
+              aria-label="Video URL"
+              className="flex-1 min-w-0 bg-transparent px-3 py-2.5 text-sm sm:text-base text-slate-900 placeholder-slate-400 focus:outline-none"
+            />
+            {urlInput ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setUrlInput('');
+                  setAnalyzeError(null);
+                  setAnalysisResult(null);
+                }}
+                title="Clear URL"
+                className="p-2 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-100 transition-colors shrink-0 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handlePaste}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Clipboard className="w-3.5 h-3.5" />
+                <span>Paste</span>
+              </button>
+            )}
+            <button
+              type="submit"
+              disabled={isAnalyzing || !urlInput.trim()}
+              aria-label="Analyze video link"
+              className="px-4 sm:px-5 py-2.5 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-95 disabled:opacity-45 text-white font-semibold rounded-lg transition-opacity shrink-0 cursor-pointer flex items-center justify-center"
+            >
+              {isAnalyzing ? <Loader2 className="w-5 h-5 animate-spin" /> : <ArrowRight className="w-5 h-5" />}
+            </button>
+          </div>
+
+          {/* Quiet Inline Platform Switcher */}
+          <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-xs">
             {platforms.map((p) => {
               const isSelected = selectedPlatform === p.id;
               return (
@@ -533,11 +632,12 @@ export const VideoDownloader: React.FC = () => {
                   onClick={() => {
                     setSelectedPlatform(p.id);
                     setAnalysisResult(null);
+                    setAnalyzeError(null);
                   }}
-                  className={`p-3 rounded-2xl border font-bold text-xs sm:text-sm transition-all ${
+                  className={`pb-0.5 font-medium transition-colors whitespace-nowrap cursor-pointer border-b-2 ${
                     isSelected
-                      ? 'border-[#22D3EE] bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] text-white shadow-lg shadow-[#8B5CF6]/20'
-                      : 'border-white/10 text-[#CBD5E1] bg-[#0E1425] hover:bg-[#172139]'
+                      ? 'text-[#22D3EE] border-[#22D3EE]'
+                      : 'text-[#A6B2C8] border-transparent hover:text-[#F8FAFC]'
                   }`}
                 >
                   {p.name}
@@ -545,298 +645,110 @@ export const VideoDownloader: React.FC = () => {
               );
             })}
           </div>
-        </div>
-
-        {/* Input Bar */}
-        <form onSubmit={handleAnalyze} className="space-y-3">
-          <div className="flex flex-col sm:flex-row items-stretch gap-2.5">
-            <div className="flex-1 flex items-center gap-1.5 rounded-2xl border border-white/10 bg-[#0E1425] focus-within:ring-2 focus-within:ring-[#8B5CF6]/40 focus-within:border-[#22D3EE] px-3 py-2 transition-all">
-              <input
-                type="url"
-                value={urlInput}
-                onChange={(e) => handleUrlChange(e.target.value)}
-                placeholder={platforms.find((p) => p.id === selectedPlatform)?.placeholder}
-                className="flex-1 min-w-0 py-2 px-1 bg-transparent text-[#F8FAFC] placeholder-[#A6B2C8]/50 text-sm sm:text-base focus:outline-none"
-              />
-              {urlInput && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setUrlInput('');
-                    setAnalyzeError(null);
-                    setAnalysisResult(null);
-                  }}
-                  className="px-2 py-1 text-[#A6B2C8] hover:text-white text-xs font-bold shrink-0 rounded-lg hover:bg-white/5 transition-colors"
-                >
-                  Clear
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={handlePaste}
-                className="px-3 py-1.5 bg-[#172139] hover:bg-[#1F2C4C] text-[#CBD5E1] text-xs font-bold rounded-xl border border-white/10 transition-colors shrink-0"
-              >
-                Paste
-              </button>
-            </div>
-
-            <button
-              type="submit"
-              disabled={isAnalyzing || !urlInput.trim()}
-              className="px-8 py-4 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 disabled:opacity-50 text-white font-bold rounded-2xl shadow-lg shadow-[#8B5CF6]/20 transition-all text-sm sm:text-base shrink-0 cursor-pointer flex items-center justify-center"
-            >
-              <span>{isAnalyzing ? 'Fetching Video...' : 'Fetch Video'}</span>
-            </button>
-          </div>
         </form>
 
-        {/* Clear URL / Validation Error Message */}
+        {/* Inline Error Message */}
         {analyzeError && (
-          <div className="p-4 rounded-2xl bg-red-500/10 border border-red-500/30 text-red-200 text-xs sm:text-sm flex items-start justify-between gap-3">
+          <div className="max-w-2xl mx-auto p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 text-red-200 text-xs sm:text-sm flex items-start justify-between gap-3">
             <div>
-              <span className="font-bold text-red-300 block">Unable to analyze URL</span>
+              <span className="font-semibold text-red-300 block">Unable to analyze URL</span>
               <span>{analyzeError}</span>
             </div>
             <button
               type="button"
               onClick={() => setAnalyzeError(null)}
-              className="text-red-300 hover:text-white text-xs font-bold shrink-0"
+              className="text-red-300 hover:text-white text-xs font-semibold shrink-0 whitespace-nowrap cursor-pointer"
             >
               Dismiss
             </button>
           </div>
         )}
+      </section>
 
-        {/* Legal & Anti-DRM Guidance Note */}
-        <div className="p-4 rounded-2xl bg-[#0E1425] border border-white/10 text-xs text-[#A6B2C8] leading-relaxed">
-          <strong className="text-[#F8FAFC]">Supported Public Media:</strong> Paste a direct MP4/WebM/MP3 link or supported public social link to download right away. For YouTube URLs, vidoclip retrieves public video, Shorts, and playlist metadata and provides official YouTube watch and creator links without bypassing YouTube technical controls.
-        </div>
+      {/* Streamlined Results Area */}
+      {analysisResult && (
+        <section className="max-w-2xl mx-auto bg-[#121A2D] rounded-2xl border border-white/10 p-5 sm:p-7 space-y-6">
+          {/* Format Tabs & Clean Rows when Streams Exist */}
+          {hasStreams && (
+            <div className="space-y-4">
+              <h2 className="text-center text-base sm:text-lg font-semibold text-[#F8FAFC]">
+                Download video as:
+              </h2>
 
-        {/* Results Area */}
-        {analysisResult && (
-          <div className="p-5 sm:p-6 rounded-2xl bg-[#0E1425] border border-[#8B5CF6]/30 space-y-6 animate-in fade-in duration-300">
-            {/* Metadata Preview */}
-            <div className="flex flex-col md:flex-row items-start gap-5">
-              <div className="w-full md:w-56 h-36 rounded-2xl overflow-hidden bg-black relative shadow-md shrink-0 border border-white/10 flex items-center justify-center">
-                {isSafeHttpUrl(analysisResult.thumbnail) ? (
-                  <img
-                    src={analysisResult.thumbnail}
-                    alt={analysisResult.title}
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <span className="text-xs font-bold uppercase tracking-wider text-[#22D3EE]/70">
-                    Media Preview
-                  </span>
+              {/* Underline Tabs */}
+              <div className="flex items-center justify-center gap-6 border-b border-white/10">
+                {videoStreams.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('video')}
+                    className={`inline-flex items-center gap-2 pb-2.5 px-2 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+                      activeTab === 'video'
+                        ? 'text-[#22D3EE] border-[#22D3EE]'
+                        : 'text-[#A6B2C8] border-transparent hover:text-[#F8FAFC]'
+                    }`}
+                  >
+                    <Film className="w-4 h-4" />
+                    <span>Video</span>
+                  </button>
                 )}
-                {analysisResult.duration && analysisResult.duration !== '00:00' && (
-                  <div className="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-black/80 text-white text-[10px] font-bold font-mono">
-                    {analysisResult.duration}
-                  </div>
+                {audioStreams.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('audio')}
+                    className={`inline-flex items-center gap-2 pb-2.5 px-2 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+                      activeTab === 'audio'
+                        ? 'text-[#22D3EE] border-[#22D3EE]'
+                        : 'text-[#A6B2C8] border-transparent hover:text-[#F8FAFC]'
+                    }`}
+                  >
+                    <Music className="w-4 h-4" />
+                    <span>Audio</span>
+                  </button>
+                )}
+                {hasPlaylist && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('playlist')}
+                    className={`inline-flex items-center gap-2 pb-2.5 px-2 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+                      activeTab === 'playlist'
+                        ? 'text-[#22D3EE] border-[#22D3EE]'
+                        : 'text-[#A6B2C8] border-transparent hover:text-[#F8FAFC]'
+                    }`}
+                  >
+                    <ListVideo className="w-4 h-4" />
+                    <span>Playlist</span>
+                  </button>
                 )}
               </div>
 
-              <div className="flex-1 space-y-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  {analysisResult.availableStreams.length > 0 ? (
-                    <div className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold">
-                      Download Ready
-                    </div>
-                  ) : (
-                    <div className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-bold">
-                      Direct Download Unavailable
-                    </div>
-                  )}
-                  {analysisResult.isShort && (
-                    <div className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px] font-bold">
-                      YouTube Shorts
-                    </div>
-                  )}
-                  {analysisResult.isPlaylist && (
-                    <div className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-[#22D3EE] text-[11px] font-bold">
-                      Playlist {analysisResult.playlistCount ? `• ${analysisResult.playlistCount} videos` : ''}
-                    </div>
-                  )}
-                </div>
-
-                <h3 className="text-lg sm:text-xl font-bold text-[#F8FAFC] leading-snug">
-                  {analysisResult.title}
-                </h3>
-
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#A6B2C8] font-medium">
-                  <span>
-                    Channel / Creator:{' '}
-                    {isSafeHttpUrl(analysisResult.channelUrl) ? (
-                      <a
-                        href={analysisResult.channelUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-[#F8FAFC] hover:text-[#22D3EE] font-semibold underline-offset-2 hover:underline"
-                      >
-                        {analysisResult.author}
-                      </a>
-                    ) : (
-                      <span className="text-[#F8FAFC] font-semibold">{analysisResult.author}</span>
-                    )}
-                  </span>
-                  <span>
-                    • Platform: <span className="uppercase text-[#22D3EE] font-bold">{analysisResult.platform}</span>
-                  </span>
-                  {analysisResult.duration && analysisResult.duration !== '00:00' && (
-                    <span>
-                      • Duration: <span className="text-[#F8FAFC] font-mono">{analysisResult.duration}</span>
-                    </span>
-                  )}
-                </div>
-
-                {/* Additional Available YouTube Metadata */}
-                {analysisResult.metadata && (
-                  <div className="flex flex-wrap gap-2 pt-1 text-[11px] text-[#CBD5E1]">
-                    {analysisResult.metadata.views && (
-                      <span className="px-2 py-0.5 rounded-lg bg-[#121A2D] border border-white/10">
-                        Views: {analysisResult.metadata.views}
-                      </span>
-                    )}
-                    {analysisResult.metadata.publishedAt && (
-                      <span className="px-2 py-0.5 rounded-lg bg-[#121A2D] border border-white/10">
-                        Published: {analysisResult.metadata.publishedAt}
-                      </span>
-                    )}
-                    {analysisResult.metadata.license && (
-                      <span className="px-2 py-0.5 rounded-lg bg-[#121A2D] border border-white/10">
-                        {analysisResult.metadata.license}
-                      </span>
-                    )}
-                    {analysisResult.metadata.category && (
-                      <span className="px-2 py-0.5 rounded-lg bg-[#121A2D] border border-white/10">
-                        {analysisResult.metadata.category}
-                      </span>
-                    )}
-                  </div>
-                )}
-
-                <p className="text-xs text-[#A6B2C8] italic pt-1">{analysisResult.legalNotice}</p>
-              </div>
-            </div>
-
-            {/* YouTube Playlist Items Preview */}
-            {analysisResult.playlistItems && analysisResult.playlistItems.length > 0 && (
-              <div className="space-y-3 pt-3 border-t border-white/10">
-                <div className="flex items-center justify-between flex-wrap gap-2">
-                  <h4 className="text-xs sm:text-sm font-bold text-[#F8FAFC]">
-                    Playlist Videos {analysisResult.playlistTitle ? `— ${analysisResult.playlistTitle}` : ''}
-                  </h4>
-                  <span className="text-[11px] text-[#A6B2C8]">Select any item to inspect its details</span>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-60 overflow-y-auto pr-1">
-                  {analysisResult.playlistItems.map((item) => (
-                    <button
-                      key={item.videoId}
-                      type="button"
-                      onClick={() => {
-                        setUrlInput(item.url);
-                        void analyzeSpecificUrl(item.url);
-                      }}
-                      className="flex items-center gap-3 p-2.5 rounded-xl bg-[#121A2D] hover:bg-[#172139] border border-white/10 text-left transition cursor-pointer"
-                    >
-                      <img
-                        src={item.thumbnail}
-                        alt={item.title}
-                        className="w-16 h-10 rounded-lg object-cover bg-black shrink-0"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold text-[#F8FAFC] truncate">{item.title}</div>
-                        {item.author && <div className="text-[11px] text-[#A6B2C8] truncate">{item.author}</div>}
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Restriction Notice + Official YouTube Options */}
-            {analysisResult.restrictionNotice && analysisResult.availableStreams.length === 0 && (
-              <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs sm:text-sm space-y-3">
-                <div className="font-bold text-amber-300">
-                  Direct Download Restricted on YouTube
-                </div>
-                <p className="leading-relaxed text-amber-100/90">{analysisResult.restrictionNotice}</p>
-
-                <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                  {isSafeHttpUrl(analysisResult.officialWatchUrl) && (
-                    <a
-                      href={analysisResult.officialWatchUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-4 py-2 rounded-xl bg-[#121A2D] hover:bg-[#172139] border border-white/15 text-[#F8FAFC] text-xs font-bold transition"
-                    >
-                      Watch on Official YouTube
-                    </a>
-                  )}
-                  {isSafeHttpUrl(analysisResult.creatorStudioUrl) && (
-                    <a
-                      href={analysisResult.creatorStudioUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-4 py-2 rounded-xl bg-[#121A2D] hover:bg-[#172139] border border-[#22D3EE]/30 text-[#22D3EE] text-xs font-bold transition"
-                    >
-                      Open YouTube Studio (Creator Download)
-                    </a>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Available Streams & Formats with Live Progress */}
-            {analysisResult.availableStreams.length > 0 && (
-              <div className="space-y-3 pt-4 border-t border-white/10">
-                <div className="flex items-center justify-between flex-wrap gap-2">
-                  <h4 className="text-sm font-bold text-[#F8FAFC]">Available Qualities & Formats</h4>
-                  <span className="text-[11px] text-[#A6B2C8]">
-                    Saves directly to Downloads / Phone Gallery
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3">
-                  {analysisResult.availableStreams.map((stream, idx) => {
+              {/* Tab Content: Clean Format Rows */}
+              {activeTab !== 'playlist' && (
+                <div className="divide-y divide-white/10">
+                  {displayedStreams.map(({ stream, idx }) => {
                     const streamKey = `${stream.quality}-${idx}`;
                     const dl = downloads[streamKey];
-                    const badge = getStreamBadge(stream);
+                    const label = formatCompactStreamTitle(stream);
                     const isBusy =
                       dl && (dl.status === 'preparing' || dl.status === 'downloading' || dl.status === 'saving');
 
                     return (
-                      <div
-                        key={streamKey}
-                        className="p-4 rounded-2xl bg-[#121A2D] border border-white/10 hover:border-[#8B5CF6]/50 shadow-sm space-y-3 transition-all"
-                      >
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                          <div className="flex items-center gap-3">
-                            <div
-                              className={`px-2.5 min-w-[46px] h-10 rounded-xl flex items-center justify-center shrink-0 text-[11px] font-black tracking-wide ${
-                                badge.isAudio
-                                  ? 'bg-violet-500/15 border border-violet-500/30 text-violet-300'
-                                  : badge.is4k
-                                  ? 'bg-gradient-to-br from-[#8B5CF6]/30 to-[#22D3EE]/30 border border-[#22D3EE]/50 text-[#22D3EE]'
-                                  : 'bg-cyan-500/15 border border-cyan-500/30 text-[#22D3EE]'
-                              }`}
-                            >
-                              {badge.label}
+                      <div key={streamKey} className="py-3.5 first:pt-1 last:pb-1 space-y-2.5">
+                        <div className="flex items-center justify-between gap-4">
+                          <div className="min-w-0">
+                            <div className="text-sm sm:text-base font-semibold text-[#F8FAFC] tabular-nums">
+                              {label.primary}
                             </div>
-                            <div>
-                              <div className="text-sm font-bold text-[#F8FAFC]">{stream.quality}</div>
-                              <div className="text-xs text-[#A6B2C8]">
-                                {stream.format} • {stream.size}
-                              </div>
+                            <div className="text-xs text-[#A6B2C8] tabular-nums truncate">
+                              {label.secondary}
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-2 flex-wrap">
+                          <div className="flex items-center gap-2 shrink-0">
                             {isBusy ? (
                               <button
                                 type="button"
                                 onClick={() => handleCancelDownload(streamKey)}
-                                className="px-3.5 py-2 bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-300 rounded-xl text-xs font-bold transition"
+                                className="px-3.5 py-2 bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-300 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
                               >
                                 Cancel
                               </button>
@@ -845,18 +757,20 @@ export const VideoDownloader: React.FC = () => {
                                 <button
                                   type="button"
                                   onClick={() => dl.blobUrl && triggerDeviceSave(dl.blobUrl, dl.filename)}
-                                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold shadow-sm transition cursor-pointer"
+                                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
                                 >
-                                  Save to Downloads
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>Save</span>
                                 </button>
                                 {canUseWebShare && (
                                   <button
                                     type="button"
                                     onClick={() => handleShareToGallery(dl)}
-                                    className="px-4 py-2 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white rounded-xl text-xs font-bold shadow-sm transition cursor-pointer"
-                                    title="Save directly to Phone Gallery / Photos"
+                                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white rounded-lg text-xs font-semibold transition-opacity whitespace-nowrap cursor-pointer"
+                                    title="Save directly to Phone Gallery"
                                   >
-                                    Save to Phone Gallery
+                                    <Share2 className="w-3.5 h-3.5" />
+                                    <span>Gallery</span>
                                   </button>
                                 )}
                               </>
@@ -864,61 +778,53 @@ export const VideoDownloader: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={() => handleDownload(stream, idx)}
-                                className="px-5 py-2.5 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white rounded-xl text-xs font-bold shadow-sm transition-all cursor-pointer"
+                                className="inline-flex items-center gap-1.5 px-4 py-2 bg-white hover:bg-slate-100 text-slate-900 rounded-lg text-xs sm:text-sm font-semibold shadow-sm transition-colors whitespace-nowrap cursor-pointer"
                               >
-                                Download
+                                <Download className="w-3.5 h-3.5 text-[#8B5CF6]" />
+                                <span>Download</span>
                               </button>
                             )}
                           </div>
                         </div>
 
-                        {/* Live Progress Bar & Telemetry */}
+                        {/* Inline Slim Progress / Status */}
                         {dl && (
-                          <div className="pt-2 border-t border-white/5 space-y-1.5">
+                          <div className="space-y-1.5">
                             {isBusy && (
                               <>
-                                <div className="flex items-center justify-between text-[11px] font-medium">
+                                <div className="flex items-center justify-between text-[11px] font-medium tabular-nums">
                                   <span className="text-[#22D3EE]">
                                     {dl.status === 'preparing'
-                                      ? 'Preparing & encoding media stream...'
+                                      ? 'Preparing stream...'
                                       : dl.status === 'saving'
-                                      ? 'Saving file to your device...'
-                                      : `Downloading... ${dl.percent}%`}
+                                      ? 'Saving to device...'
+                                      : `Downloading ${dl.percent}%`}
                                   </span>
-                                  <span className="text-[#A6B2C8] font-mono">
+                                  <span className="text-[#A6B2C8]">
                                     {dl.status === 'preparing' ? (
-                                      'Processing...'
+                                      'Processing'
                                     ) : (
                                       <>
                                         {formatBytes(dl.receivedBytes)}
                                         {dl.totalBytes > 0 ? ` / ${formatBytes(dl.totalBytes)}` : ''}
-                                        {dl.speedBps > 0 ? ` • ${formatBytes(dl.speedBps)}/s` : ''}
+                                        {dl.speedBps > 0 ? ` · ${formatBytes(dl.speedBps)}/s` : ''}
                                       </>
                                     )}
                                   </span>
                                 </div>
-                                <div className="w-full h-2 rounded-full bg-[#080B16] overflow-hidden border border-white/5">
+                                <div className="w-full h-1.5 rounded-full bg-[#080B16] overflow-hidden">
                                   <div
-                                    className={`h-full bg-gradient-to-r from-[#8B5CF6] to-[#22D3EE] transition-all duration-150 ${
-                                      dl.status === 'preparing' ? 'animate-pulse w-1/3' : ''
-                                    }`}
-                                    style={dl.status === 'preparing' ? undefined : { width: `${Math.max(5, dl.percent)}%` }}
+                                    className="h-full bg-gradient-to-r from-[#8B5CF6] to-[#22D3EE] transition-all duration-150"
+                                    style={{ width: `${dl.status === 'preparing' ? 28 : Math.max(5, dl.percent)}%` }}
                                   />
                                 </div>
                               </>
                             )}
 
                             {dl.status === 'completed' && (
-                              <div className="space-y-1">
-                                <div className="flex items-center justify-between text-xs text-emerald-400">
-                                  <span className="font-semibold truncate">Saved to Downloads: {dl.filename}</span>
-                                  <span className="font-mono text-[11px] text-emerald-300/80 shrink-0 ml-2">
-                                    {formatBytes(dl.receivedBytes)} • 100%
-                                  </span>
-                                </div>
-                                <p className="text-[11px] text-[#A6B2C8]">
-                                  Android phones automatically show saved MP4 videos in Gallery / Photos (Downloads album). On iPhone/iPad, tap "Save to Phone Gallery" and select "Save Video".
-                                </p>
+                              <div className="flex items-center justify-between text-xs text-emerald-400 tabular-nums">
+                                <span className="truncate">Saved: {dl.filename}</span>
+                                <span className="shrink-0 ml-2">{formatBytes(dl.receivedBytes)} · 100%</span>
                               </div>
                             )}
 
@@ -928,7 +834,7 @@ export const VideoDownloader: React.FC = () => {
                                 <button
                                   type="button"
                                   onClick={() => handleDownload(stream, idx)}
-                                  className="text-[#22D3EE] hover:underline font-bold ml-2 shrink-0"
+                                  className="text-[#22D3EE] hover:underline font-semibold ml-2 shrink-0 whitespace-nowrap cursor-pointer"
                                 >
                                   Retry
                                 </button>
@@ -940,29 +846,184 @@ export const VideoDownloader: React.FC = () => {
                     );
                   })}
                 </div>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+              )}
+            </div>
+          )}
 
-      {/* Downloaded Videos & Saved Gallery Section */}
-      <div className="bg-[#121A2D] rounded-3xl p-6 sm:p-8 shadow-2xl border border-white/10 space-y-5">
+          {/* Thumbnail & Clean Unboxed Metadata Summary */}
+          <div className={`flex flex-col items-center text-center gap-4 ${hasStreams ? 'pt-5 border-t border-white/10' : ''}`}>
+            <div className="w-full max-w-xs aspect-video rounded-xl overflow-hidden bg-[#080B16] border border-white/10 relative flex items-center justify-center">
+              {isSafeHttpUrl(analysisResult.thumbnail) && !thumbFailed ? (
+                <img
+                  src={analysisResult.thumbnail}
+                  alt={analysisResult.title}
+                  referrerPolicy="no-referrer"
+                  onError={() => setThumbFailed(true)}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <div className="flex flex-col items-center gap-1.5 text-[#A6B2C8]">
+                  <Play className="w-7 h-7 text-[#22D3EE]" />
+                  <span className="text-xs font-medium">Media Preview</span>
+                </div>
+              )}
+              {analysisResult.duration && analysisResult.duration !== '00:00' && (
+                <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded bg-black/80 text-white text-[11px] font-semibold tabular-nums">
+                  {analysisResult.duration}
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-1.5 max-w-lg">
+              <h3 className="text-base sm:text-lg font-semibold text-[#F8FAFC] leading-snug">
+                {analysisResult.title}
+              </h3>
+
+              <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs text-[#A6B2C8] tabular-nums">
+                {isSafeHttpUrl(analysisResult.channelUrl) ? (
+                  <a
+                    href={analysisResult.channelUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[#F8FAFC] hover:text-[#22D3EE] font-medium hover:underline"
+                  >
+                    {analysisResult.author || 'Creator'}
+                  </a>
+                ) : (
+                  <span className="text-[#F8FAFC] font-medium">{analysisResult.author || 'Creator'}</span>
+                )}
+                <span>·</span>
+                <span className="uppercase text-[#22D3EE] font-semibold">{analysisResult.platform}</span>
+                {analysisResult.isShort && (
+                  <>
+                    <span>·</span>
+                    <span>Shorts</span>
+                  </>
+                )}
+                {analysisResult.isPlaylist && (
+                  <>
+                    <span>·</span>
+                    <span>Playlist{analysisResult.playlistCount ? ` (${analysisResult.playlistCount})` : ''}</span>
+                  </>
+                )}
+                {analysisResult.metadata?.views && (
+                  <>
+                    <span>·</span>
+                    <span>{analysisResult.metadata.views} views</span>
+                  </>
+                )}
+                {analysisResult.metadata?.publishedAt && (
+                  <>
+                    <span>·</span>
+                    <span>{analysisResult.metadata.publishedAt}</span>
+                  </>
+                )}
+                {analysisResult.metadata?.license && (
+                  <>
+                    <span>·</span>
+                    <span>{analysisResult.metadata.license}</span>
+                  </>
+                )}
+              </div>
+
+              {analysisResult.legalNotice && (
+                <p className="text-[11px] text-[#A6B2C8]/80 pt-1">{analysisResult.legalNotice}</p>
+              )}
+            </div>
+          </div>
+
+          {/* Restriction Notice + Official YouTube Options */}
+          {analysisResult.restrictionNotice && !hasStreams && (
+            <div className="pt-4 border-t border-white/10 space-y-3 text-center">
+              <div className="text-xs sm:text-sm font-semibold text-amber-300">
+                Direct Download Restricted on YouTube
+              </div>
+              <p className="text-xs text-[#A6B2C8] leading-relaxed max-w-lg mx-auto">
+                {analysisResult.restrictionNotice}
+              </p>
+
+              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                {isSafeHttpUrl(analysisResult.officialWatchUrl) && (
+                  <a
+                    href={analysisResult.officialWatchUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0E1425] hover:bg-[#172139] border border-white/15 text-[#F8FAFC] text-xs font-semibold transition-colors whitespace-nowrap"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Watch on YouTube</span>
+                  </a>
+                )}
+                {isSafeHttpUrl(analysisResult.creatorStudioUrl) && (
+                  <a
+                    href={analysisResult.creatorStudioUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0E1425] hover:bg-[#172139] border border-[#22D3EE]/35 text-[#22D3EE] text-xs font-semibold transition-colors whitespace-nowrap"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>YouTube Studio (Creator)</span>
+                  </a>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* YouTube Playlist Items */}
+          {hasPlaylist && (activeTab === 'playlist' || !hasStreams) && (
+            <div className="space-y-3 pt-4 border-t border-white/10">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs sm:text-sm font-semibold text-[#F8FAFC]">
+                  Playlist Videos {analysisResult.playlistTitle ? `— ${analysisResult.playlistTitle}` : ''}
+                </h4>
+                <span className="text-[11px] text-[#A6B2C8] whitespace-nowrap">Tap to inspect</span>
+              </div>
+              <div className="divide-y divide-white/10 max-h-64 overflow-y-auto">
+                {analysisResult.playlistItems!.map((item) => (
+                  <button
+                    key={item.videoId}
+                    type="button"
+                    onClick={() => {
+                      setUrlInput(item.url);
+                      void analyzeSpecificUrl(item.url);
+                    }}
+                    className="w-full flex items-center gap-3 py-2.5 hover:bg-white/[0.03] px-1 rounded-lg text-left transition-colors cursor-pointer"
+                  >
+                    <img
+                      src={item.thumbnail}
+                      alt={item.title}
+                      referrerPolicy="no-referrer"
+                      className="w-16 h-10 rounded-md object-cover bg-[#080B16] shrink-0"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-[#F8FAFC] truncate">{item.title}</div>
+                      {item.author && <div className="text-[11px] text-[#A6B2C8] truncate">{item.author}</div>}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Downloaded Videos & Saved Library */}
+      <section className="bg-[#121A2D] rounded-2xl p-5 sm:p-7 border border-white/10 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-4">
           <div>
-            <h2 className="text-lg sm:text-xl font-black text-[#F8FAFC]">
-              Downloaded Videos & Saved Library ({downloadedJobs.length})
+            <h2 className="text-base sm:text-lg font-bold text-[#F8FAFC] tabular-nums">
+              Downloaded Videos ({downloadedJobs.length})
             </h2>
             <p className="text-xs text-[#A6B2C8] mt-0.5">
-              Completed downloads are stored here and in your Gallery (My Projects) for instant replay or saving to your device.
+              Completed files are cached locally for instant playback and saving to your device or Gallery.
             </p>
           </div>
           <button
             type="button"
             onClick={() => navigateTo('projects')}
-            className="px-4 py-2 rounded-xl bg-[#0E1425] hover:bg-[#172139] text-[#22D3EE] border border-[#22D3EE]/30 text-xs font-bold transition cursor-pointer shrink-0"
+            className="px-3.5 py-2 rounded-lg bg-[#0E1425] hover:bg-[#172139] text-[#22D3EE] border border-[#22D3EE]/30 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
-            Open Full Gallery (My Projects)
+            Open My Projects
           </button>
         </div>
 
@@ -979,10 +1040,10 @@ export const VideoDownloader: React.FC = () => {
               return (
                 <div
                   key={job.id}
-                  className="p-4 rounded-2xl bg-[#0E1425] border border-white/10 space-y-3 flex flex-col justify-between"
+                  className="p-4 rounded-xl bg-[#0E1425] border border-white/10 space-y-3 flex flex-col justify-between"
                 >
-                  <div className="space-y-3">
-                    <div className="aspect-video rounded-xl overflow-hidden bg-black border border-white/10 flex items-center justify-center relative">
+                  <div className="space-y-2.5">
+                    <div className="aspect-video rounded-lg overflow-hidden bg-black border border-white/10 flex items-center justify-center relative">
                       {playbackUrl && !isAudio ? (
                         <video
                           src={playbackUrl}
@@ -992,33 +1053,40 @@ export const VideoDownloader: React.FC = () => {
                           className="w-full h-full object-contain bg-black"
                         />
                       ) : playbackUrl && isAudio ? (
-                        <div className="w-full h-full flex flex-col items-center justify-center p-4 gap-3 bg-gradient-to-br from-[#121A2D] to-[#080B16]">
+                        <div className="w-full h-full flex flex-col items-center justify-center p-4 gap-3 bg-[#080B16]">
                           {job.thumbnail && (
-                            <img src={job.thumbnail} alt={job.name} className="w-20 h-14 object-cover rounded-lg opacity-85" />
+                            <img
+                              src={job.thumbnail}
+                              alt={job.name}
+                              referrerPolicy="no-referrer"
+                              className="w-20 h-14 object-cover rounded-md opacity-85"
+                            />
                           )}
                           <audio src={playbackUrl} controls className="w-full max-w-xs" />
                         </div>
                       ) : job.thumbnail ? (
-                        <img src={job.thumbnail} alt={job.name} className="w-full h-full object-cover opacity-80" />
+                        <img
+                          src={job.thumbnail}
+                          alt={job.name}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover opacity-80"
+                        />
                       ) : (
-                        <span className="text-xs font-bold text-slate-500 uppercase">Saved Media</span>
+                        <span className="text-xs font-medium text-slate-500">Saved Media</span>
                       )}
-                      <span className="absolute top-2 right-2 px-2 py-0.5 rounded bg-black/80 text-[10px] font-mono text-emerald-300 border border-emerald-500/30">
-                        {formatBytes(job.originalSize)}
-                      </span>
                     </div>
 
                     <div>
-                      <h3 className="text-sm font-bold text-[#F8FAFC] truncate" title={job.name}>
+                      <h3 className="text-sm font-semibold text-[#F8FAFC] truncate" title={job.name}>
                         {job.name}
                       </h3>
-                      <p className="text-[11px] text-[#A6B2C8] mt-0.5">
-                        Saved {new Date(job.timestamp).toLocaleString()}
+                      <p className="text-[11px] text-[#A6B2C8] mt-0.5 tabular-nums">
+                        {formatBytes(job.originalSize)} · Saved {new Date(job.timestamp).toLocaleString()}
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/10">
+                  <div className="flex items-center gap-2 pt-2 border-t border-white/10">
                     <button
                       type="button"
                       onClick={() => {
@@ -1031,14 +1099,14 @@ export const VideoDownloader: React.FC = () => {
                           addToast('warning', 'Cached file expired', 'Please re-download from the link above.');
                         }
                       }}
-                      className="flex-1 py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition cursor-pointer"
+                      className="flex-1 py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
                     >
                       Save to Device
                     </button>
                     <button
                       type="button"
                       onClick={() => handleSavedItemToGallery(job.id, job.name)}
-                      className="flex-1 py-2 px-3 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white text-xs font-bold transition cursor-pointer"
+                      className="flex-1 py-2 px-3 rounded-lg bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white text-xs font-semibold transition-opacity whitespace-nowrap cursor-pointer"
                     >
                       Save to Gallery
                     </button>
@@ -1054,9 +1122,10 @@ export const VideoDownloader: React.FC = () => {
                         });
                         addToast('info', 'Removed from downloaded videos');
                       }}
-                      className="px-3 py-2 rounded-xl bg-red-950/40 hover:bg-red-900/60 text-red-400 border border-red-800/50 text-xs font-bold transition cursor-pointer"
+                      aria-label="Delete saved video"
+                      className="p-2 rounded-lg bg-red-950/40 hover:bg-red-900/60 text-red-400 border border-red-800/50 transition-colors shrink-0 cursor-pointer"
                     >
-                      Delete
+                      <Trash2 className="w-4 h-4" />
                     </button>
                   </div>
                 </div>
@@ -1064,47 +1133,50 @@ export const VideoDownloader: React.FC = () => {
             })}
           </div>
         ) : (
-          <div className="p-8 rounded-2xl bg-[#0E1425] border border-white/5 text-center space-y-1.5">
-            <div className="text-sm font-bold text-[#F8FAFC]">No Downloaded Videos Yet</div>
+          <div className="py-6 text-center space-y-1">
+            <div className="text-sm font-semibold text-[#F8FAFC]">No Downloaded Videos Yet</div>
             <p className="text-xs text-[#A6B2C8]">
-              When you download a video above, it automatically appears right here and in My Projects / Gallery.
+              Downloads completed above appear here and in My Projects for offline replay.
             </p>
           </div>
         )}
-      </div>
+      </section>
 
-      {/* Feature Explanations cards */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pt-6">
-        <div className="p-6 rounded-3xl bg-[#121A2D] border border-white/10 shadow-sm space-y-2">
-          <div className="w-8 h-8 rounded-xl bg-[#8B5CF6]/20 border border-[#8B5CF6]/30 text-[#C4B5FD] font-bold flex items-center justify-center text-xs">
-            1
-          </div>
-          <h4 className="font-bold text-[#F8FAFC] text-base">Paste Any Social URL</h4>
-          <p className="text-xs text-[#A6B2C8] leading-relaxed">
-            Copy a public YouTube, TikTok, Instagram, Facebook, X/Twitter, or direct MP4 link and click Analyze Video.
+      {/* Supported Media & How It Works */}
+      <section className="space-y-4 pt-2">
+        <div className="text-center space-y-1">
+          <h3 className="text-sm font-semibold text-[#F8FAFC]">How It Works</h3>
+          <p className="text-xs text-[#A6B2C8]">
+            Works on Android, iOS, Windows, and macOS browsers for public social links and direct media URLs.
           </p>
         </div>
 
-        <div className="p-6 rounded-3xl bg-[#121A2D] border border-white/10 shadow-sm space-y-2">
-          <div className="w-8 h-8 rounded-xl bg-[#22D3EE]/20 border border-[#22D3EE]/30 text-[#67E8F9] font-bold flex items-center justify-center text-xs">
-            2
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="p-5 rounded-2xl bg-[#121A2D] border border-white/10 space-y-1.5">
+            <div className="text-xs font-bold text-[#22D3EE] tabular-nums">01</div>
+            <h4 className="font-semibold text-[#F8FAFC] text-sm">Paste a Public Link</h4>
+            <p className="text-xs text-[#A6B2C8] leading-relaxed">
+              Paste a TikTok, Instagram, Facebook, X/Twitter, direct MP4/MP3 link, or YouTube URL and submit.
+            </p>
           </div>
-          <h4 className="font-bold text-[#F8FAFC] text-base">Choose Quality up to 4K</h4>
-          <p className="text-xs text-[#A6B2C8] leading-relaxed">
-            Select 2160p 4K Ultra HD, 1080p Full HD, 720p HD, Fast Direct MP4, or MP3/M4A audio with live progress tracking.
-          </p>
-        </div>
 
-        <div className="p-6 rounded-3xl bg-[#121A2D] border border-white/10 shadow-sm space-y-2">
-          <div className="w-8 h-8 rounded-xl bg-violet-500/20 border border-violet-500/30 text-violet-300 font-bold flex items-center justify-center text-xs">
-            3
+          <div className="p-5 rounded-2xl bg-[#121A2D] border border-white/10 space-y-1.5">
+            <div className="text-xs font-bold text-[#22D3EE] tabular-nums">02</div>
+            <h4 className="font-semibold text-[#F8FAFC] text-sm">Pick Format & Quality</h4>
+            <p className="text-xs text-[#A6B2C8] leading-relaxed">
+              Switch between Video and Audio formats up to 4K Ultra HD, 1080p, 720p, or MP3 with live progress.
+            </p>
           </div>
-          <h4 className="font-bold text-[#F8FAFC] text-base">Save to Downloads & Gallery</h4>
-          <p className="text-xs text-[#A6B2C8] leading-relaxed">
-            Videos save directly into your phone Downloads folder and can be shared straight into your phone Gallery.
-          </p>
+
+          <div className="p-5 rounded-2xl bg-[#121A2D] border border-white/10 space-y-1.5">
+            <div className="text-xs font-bold text-[#22D3EE] tabular-nums">03</div>
+            <h4 className="font-semibold text-[#F8FAFC] text-sm">Save to Device & Gallery</h4>
+            <p className="text-xs text-[#A6B2C8] leading-relaxed">
+              Files save directly into your Downloads folder and can be shared straight into your phone Gallery.
+            </p>
+          </div>
         </div>
-      </div>
+      </section>
     </div>
   );
 };
