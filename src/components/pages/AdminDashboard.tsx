@@ -1459,7 +1459,7 @@ export const AdminDashboard: React.FC = () => {
   }
 
   return (
-    <div className="min-h-screen bg-[#080B16] text-slate-100 font-[Poppins]">
+    <div className="min-h-screen w-full overflow-x-hidden bg-[#080B16] text-slate-100 font-[Poppins]">
       <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
         {/* Top Bar Contract: Breadcrumb trail on left, primary actions on right */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-slate-800">
@@ -1530,10 +1530,10 @@ export const AdminDashboard: React.FC = () => {
         <div className="pt-6 grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-8 items-start">
           {/* Sidebar Navigation */}
           <aside className="bg-[#0F172A] border border-slate-800 rounded-xl p-3 space-y-6">
-            <nav className="flex lg:flex-col gap-1 overflow-x-auto">
+            <nav className="flex flex-wrap lg:flex-col gap-1.5">
               <button
                 onClick={() => setActiveTab('overview')}
-                className={`w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
+                className={`w-auto lg:w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
                   activeTab === 'overview'
                     ? 'bg-cyan-500 text-slate-950'
                     : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
@@ -1545,7 +1545,7 @@ export const AdminDashboard: React.FC = () => {
 
               <button
                 onClick={() => setActiveTab('users')}
-                className={`w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
+                className={`w-auto lg:w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
                   activeTab === 'users'
                     ? 'bg-cyan-500 text-slate-950'
                     : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
@@ -1559,7 +1559,7 @@ export const AdminDashboard: React.FC = () => {
 
               <button
                 onClick={() => setActiveTab('activity')}
-                className={`w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
+                className={`w-auto lg:w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
                   activeTab === 'activity'
                     ? 'bg-cyan-500 text-slate-950'
                     : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
@@ -1573,7 +1573,7 @@ export const AdminDashboard: React.FC = () => {
 
               <button
                 onClick={() => setActiveTab('database')}
-                className={`w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
+                className={`w-auto lg:w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
                   activeTab === 'database'
                     ? 'bg-cyan-500 text-slate-950'
                     : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
@@ -1585,13 +1585,13 @@ export const AdminDashboard: React.FC = () => {
 
               <button
                 onClick={() => setActiveTab('settings')}
-                className={`w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
+                className={`w-auto lg:w-full text-left px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-between gap-2 ${
                   activeTab === 'settings'
                     ? 'bg-cyan-500 text-slate-950'
                     : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
                 }`}
               >
-                <span>Settings</span>
+                <span>Settings &amp; Ads</span>
                 <span className="font-mono tabular-nums text-[11px]">
                   {nativeMode === 'LIVE' || bannerMode === 'LIVE' ? 'LIVE' : 'TEST'}
                 </span>
@@ -1622,6 +1622,123 @@ export const AdminDashboard: React.FC = () => {
 
           {/* Main Content Viewport */}
           <div className="space-y-6 min-w-0">
+            {/* Quick Adsterra TEST / LIVE Switcher Strip (always visible across mobile & desktop) */}
+            <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+              <div className="space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold text-white">Adsterra Advertising Mode</span>
+                  <span
+                    className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold ${
+                      nativeMode === 'LIVE' || bannerMode === 'LIVE'
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                        : 'bg-amber-400/20 text-amber-300 border border-amber-400/30'
+                    }`}
+                  >
+                    Native: {nativeMode} ({adNativeEnabled ? 'ON' : 'OFF'}) · Banner: {bannerMode} ({adBannerEnabled ? 'ON' : 'OFF'})
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Switch Native Ads or Standard Display Banner Ads between TEST and LIVE mode directly here.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center rounded-lg bg-[#080B16] border border-slate-800 p-0.5">
+                  <span className="px-2 text-[10px] font-semibold text-slate-400">Native:</span>
+                  <button
+                    type="button"
+                    disabled={isSavingAdSettings}
+                    onClick={async () => {
+                      const res = await setNativeMode('TEST');
+                      if (res.success) {
+                        addToast('info', 'Native Banner set to TEST MODE');
+                      } else {
+                        addToast('error', 'Failed to switch Native mode', res.error);
+                      }
+                    }}
+                    className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer disabled:opacity-50 ${
+                      nativeMode === 'TEST'
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    TEST
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSavingAdSettings}
+                    onClick={async () => {
+                      const res = await setNativeMode('LIVE');
+                      if (res.success) {
+                        addToast('success', 'Native Banner set to LIVE MODE');
+                      } else {
+                        addToast('error', 'Failed to switch Native mode', res.error);
+                      }
+                    }}
+                    className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer disabled:opacity-50 ${
+                      nativeMode === 'LIVE'
+                        ? 'bg-emerald-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    LIVE
+                  </button>
+                </div>
+
+                <div className="inline-flex items-center rounded-lg bg-[#080B16] border border-slate-800 p-0.5">
+                  <span className="px-2 text-[10px] font-semibold text-slate-400">Banner:</span>
+                  <button
+                    type="button"
+                    disabled={isSavingAdSettings}
+                    onClick={async () => {
+                      const res = await setBannerMode('TEST');
+                      if (res.success) {
+                        addToast('info', 'Standard Banner set to TEST MODE');
+                      } else {
+                        addToast('error', 'Failed to switch Banner mode', res.error);
+                      }
+                    }}
+                    className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer disabled:opacity-50 ${
+                      bannerMode === 'TEST'
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    TEST
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSavingAdSettings}
+                    onClick={async () => {
+                      const res = await setBannerMode('LIVE');
+                      if (res.success) {
+                        addToast('success', 'Standard Banner set to LIVE MODE');
+                      } else {
+                        addToast('error', 'Failed to switch Banner mode', res.error);
+                      }
+                    }}
+                    className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer disabled:opacity-50 ${
+                      bannerMode === 'LIVE'
+                        ? 'bg-emerald-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    LIVE
+                  </button>
+                </div>
+
+                {activeTab !== 'settings' && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('settings')}
+                    className="px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    All Ad Settings &amp; Previews
+                  </button>
+                )}
+              </div>
+            </div>
+
             {/* KPI Metric Strip - Single elevation, tabular numerals */}
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
               <div className="bg-[#0F172A] border border-slate-800 rounded-xl p-5 space-y-1">
