@@ -191,12 +191,6 @@ export const HomePage: React.FC = () => {
                 Video Downloader
               </button>
               <button
-                onClick={() => handleLaunchTool('youtube-downloader')}
-                className="px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-[#121A2D] hover:bg-[#1a2540] text-slate-200 hover:text-white border border-slate-700/80 hover:border-cyan-400 transition transform active:scale-95 shadow-md"
-              >
-                YouTube Downloader
-              </button>
-              <button
                 onClick={() => handleLaunchTool('social-resizer')}
                 className="px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-[#121A2D] hover:bg-[#1a2540] text-slate-200 hover:text-white border border-slate-700/80 hover:border-violet-400 transition transform active:scale-95 shadow-md"
               >
@@ -708,8 +702,7 @@ export const HomePage: React.FC = () => {
               { id: 'image', name: 'Photo & AI Editor', count: '2 Editors', tool: 'ai-image-editor' },
               { id: 'audio', name: 'Audio Extractor', count: 'MP3 & WAV', tool: 'converter' },
               { id: 'downloader', name: '4K Downloader', count: 'Social Video', tool: 'video-downloader' },
-              { id: 'youtube-downloader', name: 'YouTube Studio Tool', count: 'MP4 · WebM · MP3', tool: 'youtube-downloader' },
-              { id: 'all', name: 'All Media Tools', count: '12 Tools', tool: 'all-tools' },
+              { id: 'all', name: 'All Media Tools', count: '11 Tools', tool: 'all-tools' },
             ].map((cat) => (
               <button
                 key={cat.id}

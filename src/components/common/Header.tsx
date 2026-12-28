@@ -19,7 +19,6 @@ export const Header: React.FC = () => {
     { label: 'Compress Video', id: 'video-compressor' },
     { label: 'Photo Editor', id: 'image-editor' },
     { label: 'Download Video', id: 'video-downloader' },
-    { label: 'YouTube Tool', id: 'youtube-downloader' },
     { label: 'Projects', id: 'projects' },
   ];
 
@@ -55,7 +54,7 @@ export const Header: React.FC = () => {
               <button
                 key={item.id}
                 onClick={() => handleNav(item.id)}
-                className={`px-2 py-1.5 rounded-xl text-[11px] font-semibold transition-all duration-150 flex items-center gap-1 cursor-pointer relative whitespace-nowrap shrink-0 ${
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold transition-all duration-150 flex items-center gap-1 cursor-pointer relative whitespace-nowrap shrink-0 ${
                   isActive
                     ? 'bg-white/10 text-white border border-white/15 shadow-sm'
                     : 'text-[#CBD5E1] hover:text-white hover:bg-white/5'

@@ -42,18 +42,6 @@ import {
   SafeUrlCheck,
   stopMediaDownloaderTimers,
 } from './src/server/mediaDownloader';
-import {
-  handleYouTubeAnalyzeUrl,
-  handleYouTubeDeleteJob,
-  handleYouTubeDownloadJob,
-  handleYouTubeGetJobStatus,
-  handleYouTubePrepareAuthorizedUrl,
-  handleYouTubeStartProcess,
-  handleYouTubeUploadChunk,
-  handleYouTubeUploadComplete,
-  handleYouTubeUploadInit,
-  stopYouTubeModuleTimers,
-} from './src/server/youtubeModule';
 import { createPollinationsRouter } from './src/server/routes/pollinations';
 import { isPollinationsConfigured } from './src/server/services/pollinations';
 import {
@@ -1681,103 +1669,6 @@ async function startServer() {
   });
 
   // ============================================================================
-  // 2B. YOUTUBE AUTHORIZED PROCESSING & FFMPEG MODULE
-  // ============================================================================
-  const youtubeChunkRateLimiter = createRateLimiter(
-    () => 160,
-    60_000,
-    'Upload chunk rate limit exceeded. Please wait briefly and retry.'
-  );
-
-  app.post('/api/youtube-module/analyze-url', aiMediaRateLimiter, async (req: Request, res: Response) => {
-    await handleYouTubeAnalyzeUrl(req, res);
-  });
-
-  app.post(
-    '/api/youtube-module/upload-init',
-    aiMediaRateLimiter,
-    requireUserOrAdminAuth,
-    async (req: Request, res: Response) => {
-      const sess = (req as RequestWithSession).verifiedSession!;
-      const allowedMaxMB = await getAllowedVideoUploadMB(sess);
-      await handleYouTubeUploadInit(req, res, sess.sub, allowedMaxMB);
-    }
-  );
-
-  app.post(
-    '/api/youtube-module/upload-chunk/:uploadId',
-    youtubeChunkRateLimiter,
-    requireUserOrAdminAuth,
-    express.raw({ type: 'application/octet-stream', limit: '25mb' }),
-    async (req: Request, res: Response) => {
-      const sess = (req as RequestWithSession).verifiedSession!;
-      await handleYouTubeUploadChunk(req, res, sess.sub, sess.role === 'admin');
-    }
-  );
-
-  app.post(
-    '/api/youtube-module/upload-complete/:uploadId',
-    aiMediaRateLimiter,
-    requireUserOrAdminAuth,
-    async (req: Request, res: Response) => {
-      const sess = (req as RequestWithSession).verifiedSession!;
-      await handleYouTubeUploadComplete(req, res, sess.sub, sess.role === 'admin');
-    }
-  );
-
-  app.post(
-    '/api/youtube-module/prepare-url',
-    aiMediaRateLimiter,
-    requireUserOrAdminAuth,
-    async (req: Request, res: Response) => {
-      const sess = (req as RequestWithSession).verifiedSession!;
-      const allowedMaxMB = await getAllowedVideoUploadMB(sess);
-      await handleYouTubePrepareAuthorizedUrl(req, res, sess.sub, allowedMaxMB);
-    }
-  );
-
-  app.post(
-    '/api/youtube-module/process',
-    aiMediaRateLimiter,
-    requireUserOrAdminAuth,
-    async (req: Request, res: Response) => {
-      const sess = (req as RequestWithSession).verifiedSession!;
-      serverStats.totalJobsProcessed += 1;
-      await handleYouTubeStartProcess(req, res, sess.sub, sess.role === 'admin');
-    }
-  );
-
-  app.get(
-    '/api/youtube-module/jobs/:jobId',
-    youtubeChunkRateLimiter,
-    requireUserOrAdminAuth,
-    async (req: Request, res: Response) => {
-      const sess = (req as RequestWithSession).verifiedSession!;
-      await handleYouTubeGetJobStatus(req, res, sess.sub, sess.role === 'admin');
-    }
-  );
-
-  app.get(
-    '/api/youtube-module/jobs/:jobId/download',
-    aiMediaRateLimiter,
-    requireUserOrAdminAuth,
-    async (req: Request, res: Response) => {
-      const sess = (req as RequestWithSession).verifiedSession!;
-      await handleYouTubeDownloadJob(req, res, sess.sub, sess.role === 'admin');
-    }
-  );
-
-  app.delete(
-    '/api/youtube-module/jobs/:jobId',
-    aiMediaRateLimiter,
-    requireUserOrAdminAuth,
-    async (req: Request, res: Response) => {
-      const sess = (req as RequestWithSession).verifiedSession!;
-      await handleYouTubeDeleteJob(req, res, sess.sub, sess.role === 'admin');
-    }
-  );
-
-  // ============================================================================
   // 3. HUGGING FACE & OPEN-SOURCE AI ENDPOINTS
   // ============================================================================
   async function resolveVerifiedActorId(req: Request): Promise<string> {
@@ -2796,7 +2687,6 @@ async function startServer() {
   <url><loc>${baseUrl}/image-compressor</loc><priority>0.9</priority><changefreq>weekly</changefreq></url>
   <url><loc>${baseUrl}/image-editor</loc><priority>0.9</priority><changefreq>weekly</changefreq></url>
   <url><loc>${baseUrl}/video-downloader</loc><priority>0.9</priority><changefreq>weekly</changefreq></url>
-  <url><loc>${baseUrl}/youtube-downloader</loc><priority>0.9</priority><changefreq>weekly</changefreq></url>
   <url><loc>${baseUrl}/converter</loc><priority>0.8</priority><changefreq>weekly</changefreq></url>
   <url><loc>${baseUrl}/pricing</loc><priority>0.7</priority><changefreq>monthly</changefreq></url>
   <url><loc>${baseUrl}/faq</loc><priority>0.7</priority><changefreq>monthly</changefreq></url>
@@ -2872,7 +2762,6 @@ async function startServer() {
     isShuttingDown = true;
     console.log(`[Shutdown] Received ${signal}. Closing Vidoclip backend gracefully...`);
     stopMediaDownloaderTimers();
-    stopYouTubeModuleTimers();
     sessionStore.stop();
     httpServer.close((err) => {
       if (err) {

@@ -91,8 +91,6 @@ You can either click **New -> Blueprint** in Render (it automatically reads `ren
    | `HF_TOKEN` | Your Hugging Face Token |
    | `POLLINATIONS_API_KEY` | Your Pollinations API key |
    | `REMBG_SERVICE_URL` | Optional custom background-removal service URL |
-   | `YOUTUBE_API_KEY` | Optional YouTube Data API v3 key |
-   | `YOUTUBE_COOKIES` | Optional server-side cookie secret |
 
 5. Click **Create Web Service** and wait for the build to succeed.
 6. Copy your new Render URL from the top of the page, for example:
