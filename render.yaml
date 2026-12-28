@@ -49,3 +49,5 @@ services:
         sync: false
       - key: REMBG_SERVICE_URL
         sync: false
+      - key: YOUTUBE_API_KEY
+        sync: false

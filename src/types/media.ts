@@ -11,6 +11,7 @@ export type ToolId =
   | 'image-compressor'
   | 'image-editor'
   | 'video-downloader'
+  | 'youtube-downloader'
   | 'converter'
   | 'media-converter'
   | 'social-resizer'

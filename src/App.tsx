@@ -11,6 +11,7 @@ import { VideoCompressor } from './components/tools/VideoCompressor';
 import { ImageCompressor } from './components/tools/ImageCompressor';
 import { ImageEditor } from './components/tools/ImageEditor';
 import { VideoDownloader } from './components/tools/VideoDownloader';
+import { YouTubeDownloader } from './components/tools/YouTubeDownloader';
 import { MediaConverter } from './components/tools/MediaConverter';
 import { SocialResizer } from './components/tools/SocialResizer';
 import { AiImageStudio } from './components/tools/AiImageStudio';
@@ -39,6 +40,7 @@ const TOOL_PAGE_IDS = new Set([
   'image-compressor',
   'image-editor',
   'video-downloader',
+  'youtube-downloader',
   'converter',
   'media-converter',
   'social-resizer',
@@ -86,6 +88,7 @@ const MainRouter: React.FC = () => {
             {activeTool === 'image-compressor' && <ImageCompressor />}
             {activeTool === 'image-editor' && <ImageEditor />}
             {activeTool === 'video-downloader' && <VideoDownloader />}
+            {activeTool === 'youtube-downloader' && <YouTubeDownloader />}
             {(activeTool === 'converter' || activeTool === 'media-converter') && <MediaConverter />}
             {activeTool === 'social-resizer' && <SocialResizer />}
             {activeTool === 'pricing' && <PricingPage />}

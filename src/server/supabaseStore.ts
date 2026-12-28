@@ -98,6 +98,7 @@ export const PLATFORM_TOOLS_CATALOG: Array<{
   category: string;
 }> = [
   { toolId: 'video-downloader', toolName: 'Social Media Video Downloader', category: 'Downloader' },
+  { toolId: 'youtube-downloader', toolName: 'YouTube Video Downloader', category: 'Downloader' },
   { toolId: 'ai-video-creator', toolName: 'AI Video Creator & Image Animator', category: 'AI Studio' },
   { toolId: 'ai-image-studio', toolName: 'AI Image Studio', category: 'AI Studio' },
   { toolId: 'ai-image-editor', toolName: 'AI Image Editor', category: 'AI Studio' },
@@ -738,6 +739,8 @@ export function normalizeToolId(rawToolId: string): { toolId: string; toolName: 
     'media-converter': 'converter',
     'video_download': 'video-downloader',
     'video-download': 'video-downloader',
+    'youtube-download': 'youtube-downloader',
+    'youtube_download': 'youtube-downloader',
     'ai-video': 'ai-video-creator',
     'social-resize': 'social-resizer',
     'video-compress': 'video-compressor',

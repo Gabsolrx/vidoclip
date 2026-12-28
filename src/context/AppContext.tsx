@@ -52,6 +52,7 @@ const VALID_TOOL_IDS: ToolId[] = [
   'all-tools',
   'projects',
   'video-downloader',
+  'youtube-downloader',
   'video-compressor',
   'image-editor',
   'image-compressor',
@@ -185,6 +186,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const PROTECTED_TOOLS = new Set<ToolId>([
     'video-downloader',
+    'youtube-downloader',
     'video-compressor',
     'image-editor',
     'image-compressor',
@@ -201,6 +203,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const TRACKED_USAGE_TOOLS = new Set<ToolId>([
     'video-downloader',
+    'youtube-downloader',
     'video-compressor',
     'image-editor',
     'image-compressor',
