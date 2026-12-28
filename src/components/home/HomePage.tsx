@@ -135,7 +135,7 @@ export const HomePage: React.FC = () => {
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onFocus={() => setSearchFocused(true)}
-                placeholder="What would you like to create today? (e.g. AI video, resize 9:16, compress video, convert MP3...)"
+                placeholder="What would you like to create today? (e.g. AI video, AI writer, resize 9:16, compress video...)"
                 className="w-full bg-transparent px-4 py-3.5 text-xs sm:text-sm text-white placeholder-slate-400 focus:outline-none"
               />
               {searchQuery && (
@@ -235,6 +235,13 @@ export const HomePage: React.FC = () => {
               >
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                 <span>AI Background Remover</span>
+              </button>
+              <button
+                onClick={() => handleLaunchTool('ai-writer-audio')}
+                className="px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-[#121A2D] hover:bg-[#1a2540] text-violet-300 hover:text-white border border-violet-500/50 hover:border-violet-400 transition transform active:scale-95 shadow-md flex items-center gap-1.5"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-violet-400 animate-pulse" />
+                <span>AI Writer</span>
               </button>
               <button
                 onClick={() => handleLaunchTool('image-editor')}
@@ -370,7 +377,41 @@ export const HomePage: React.FC = () => {
               </div>
             </div>
 
-            {/* 3. Video Compressor */}
+            {/* 4. AI Writer */}
+            <div
+              onClick={() => handleLaunchTool('ai-writer-audio')}
+              className="group relative bg-[#121A2D] hover:bg-[#172139] border border-slate-800/80 hover:border-violet-500/60 rounded-2xl p-3.5 transition-all duration-200 cursor-pointer shadow-lg hover:shadow-violet-500/10 flex flex-col justify-between"
+            >
+              <div className="space-y-3">
+                <div className="aspect-video w-full rounded-xl overflow-hidden bg-slate-950 relative border border-slate-800 flex flex-col items-center justify-center p-4 gap-2 group-hover:scale-[1.02] transition-transform">
+                  <div className="w-full max-w-[220px] space-y-1.5 text-left">
+                    <div className="h-2 w-3/4 rounded bg-gradient-to-r from-violet-500/70 to-cyan-400/70" />
+                    <div className="h-2 w-full rounded bg-slate-800" />
+                    <div className="h-2 w-5/6 rounded bg-slate-800" />
+                  </div>
+                  <div className="text-[10px] font-mono text-violet-300 mt-1">
+                    Articles · AI Chat · MP3 Voiceover
+                  </div>
+                  <span className="absolute top-2 right-2 px-2 py-0.5 rounded text-[9px] font-bold bg-violet-500/20 text-violet-300 border border-violet-500/40">
+                    AI
+                  </span>
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-white group-hover:text-violet-400 transition-colors">
+                    AI Writer
+                  </h3>
+                  <p className="text-[11px] text-[#A6B2C8] mt-1 leading-snug">
+                    Write articles, captions, and scripts, chat with AI models, and synthesize downloadable MP3/WAV voiceovers.
+                  </p>
+                </div>
+              </div>
+              <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between text-[11px]">
+                <span className="text-violet-400 font-bold group-hover:underline">Open AI Writer</span>
+                <span className="text-slate-500 text-[10px]">Text & Voice</span>
+              </div>
+            </div>
+
+            {/* 5. Video Compressor */}
             <div
               onClick={() => handleLaunchTool('video-compressor')}
               className="group relative bg-[#121A2D] hover:bg-[#172139] border border-slate-800/80 hover:border-cyan-500/60 rounded-2xl p-3.5 transition-all duration-200 cursor-pointer shadow-lg hover:shadow-cyan-500/10 flex flex-col justify-between"
@@ -407,7 +448,7 @@ export const HomePage: React.FC = () => {
               </div>
             </div>
 
-            {/* 4. AI Image Studio */}
+            {/* 6. AI Image Studio */}
             <div
               onClick={() => handleLaunchTool('ai-image-studio')}
               className="group relative bg-[#121A2D] hover:bg-[#172139] border border-slate-800/80 hover:border-violet-500/60 rounded-2xl p-3.5 transition-all duration-200 cursor-pointer shadow-lg hover:shadow-violet-500/10 flex flex-col justify-between"
@@ -442,7 +483,7 @@ export const HomePage: React.FC = () => {
               </div>
             </div>
 
-            {/* 5. Image Compressor */}
+            {/* 7. Image Compressor */}
             <div
               onClick={() => handleLaunchTool('image-compressor')}
               className="group relative bg-[#121A2D] hover:bg-[#172139] border border-slate-800/80 hover:border-emerald-500/60 rounded-2xl p-3.5 transition-all duration-200 cursor-pointer shadow-lg hover:shadow-emerald-500/10 flex flex-col justify-between"
@@ -479,7 +520,7 @@ export const HomePage: React.FC = () => {
               </div>
             </div>
 
-            {/* 6. AI Image Background Remover */}
+            {/* 8. AI Image Background Remover */}
             <div
               onClick={() => handleLaunchTool('bg-remover')}
               className="group relative bg-[#121A2D] hover:bg-[#172139] border border-slate-800/80 hover:border-cyan-500/60 rounded-2xl p-3.5 transition-all duration-200 cursor-pointer shadow-lg hover:shadow-cyan-500/10 flex flex-col justify-between"
@@ -506,6 +547,36 @@ export const HomePage: React.FC = () => {
               <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between text-[11px]">
                 <span className="text-cyan-400 font-bold group-hover:underline">Remove Background</span>
                 <span className="text-slate-500 text-[10px]">RGBA Cutout</span>
+              </div>
+            </div>
+
+            {/* 9. AI Image Editor */}
+            <div
+              onClick={() => handleLaunchTool('ai-image-editor')}
+              className="group relative bg-[#121A2D] hover:bg-[#172139] border border-slate-800/80 hover:border-cyan-500/60 rounded-2xl p-3.5 transition-all duration-200 cursor-pointer shadow-lg hover:shadow-cyan-500/10 flex flex-col justify-between"
+            >
+              <div className="space-y-3">
+                <div className="aspect-video w-full rounded-xl overflow-hidden bg-slate-950 relative border border-slate-800 flex flex-col items-center justify-center p-4 gap-1.5 group-hover:scale-[1.02] transition-transform">
+                  <div className="text-xs font-bold text-cyan-300">Prompt-Guided Image Edit</div>
+                  <div className="text-[10px] font-mono text-slate-400">
+                    Outfits · Scenes · Lighting · Retouch
+                  </div>
+                  <span className="absolute top-2 right-2 px-2 py-0.5 rounded text-[9px] font-bold bg-cyan-500/20 text-cyan-300 border border-cyan-500/40">
+                    AI
+                  </span>
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-white group-hover:text-cyan-400 transition-colors">
+                    AI Image Editor
+                  </h3>
+                  <p className="text-[11px] text-[#A6B2C8] mt-1 leading-snug">
+                    Upload a photo and change outfits, swap backgrounds, or transform scenes using text instructions.
+                  </p>
+                </div>
+              </div>
+              <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between text-[11px]">
+                <span className="text-cyan-400 font-bold group-hover:underline">Edit with AI</span>
+                <span className="text-slate-500 text-[10px]">Image-to-Image</span>
               </div>
             </div>
           </div>
@@ -620,9 +691,10 @@ export const HomePage: React.FC = () => {
             <p className="text-xs text-[#A6B2C8]">Browse focused creative disciplines</p>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
             {[
               { id: 'ai', name: 'AI Video & Image', count: '4 Tools', tool: 'ai-video-creator' },
+              { id: 'ai-writer', name: 'AI Writer & Voice', count: 'Text & TTS', tool: 'ai-writer-audio' },
               { id: 'bg-remove', name: 'AI BG Remover', count: 'Alpha PNG', tool: 'bg-remover' },
               { id: 'social', name: 'Social Resizer', count: '2 Tools', tool: 'social-resizer' },
               { id: 'image-compress', name: 'Image Compressor', count: 'Batch & ZIP', tool: 'image-compressor' },
