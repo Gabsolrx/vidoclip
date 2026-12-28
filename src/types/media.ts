@@ -26,7 +26,7 @@ export type ToolId =
   | 'auth'
   | 'login';
 
-export type Platform = 'youtube' | 'tiktok' | 'instagram' | 'facebook' | 'twitter' | 'direct';
+export type Platform = 'facebook' | 'tiktok' | 'instagram' | 'twitter' | 'direct';
 
 export interface VideoStreamOption {
   quality: string;
@@ -39,23 +39,10 @@ export interface VideoStreamOption {
   requiresAuth?: boolean;
 }
 
-export interface YouTubePlaylistItem {
-  videoId: string;
-  title: string;
-  author?: string;
-  duration?: string;
-  thumbnail: string;
-  url: string;
-}
-
 export interface VideoAnalysisResult {
   title: string;
   platform: Platform | string;
   videoId?: string;
-  playlistId?: string;
-  urlType?: 'standard' | 'shorts' | 'playlist';
-  isShort?: boolean;
-  isPlaylist?: boolean;
   isAuthorized?: boolean;
   duration?: string;
   thumbnail?: string;
@@ -63,11 +50,6 @@ export interface VideoAnalysisResult {
   channelUrl?: string;
   sourceHost?: string;
   originalUrl?: string;
-  officialWatchUrl?: string;
-  creatorStudioUrl?: string;
-  playlistTitle?: string;
-  playlistCount?: number;
-  playlistItems?: YouTubePlaylistItem[];
   metadata?: {
     views?: string;
     publishedAt?: string;

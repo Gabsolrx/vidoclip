@@ -57,7 +57,6 @@ interface AdminDashboardResponse {
     hasAnonKey: boolean;
     usingServiceRole: boolean;
     projectHost: string | null;
-    youtubeCookiesConfigured?: boolean;
   };
   schemaConnectedAt: string | null;
   registeredUsers: RegisteredUserRecord[];
@@ -2374,9 +2373,6 @@ export const AdminDashboard: React.FC = () => {
                           URL: {data?.supabaseStatus?.hasUrl ? 'Set' : 'Missing'} · Service Role:{' '}
                           {data?.supabaseStatus?.hasServiceRoleKey ? 'Set' : 'Missing'} · Anon:{' '}
                           {data?.supabaseStatus?.hasAnonKey ? 'Set' : 'Missing'}
-                        </div>
-                        <div className="text-slate-400">
-                          YouTube Cookies: {data?.supabaseStatus?.youtubeCookiesConfigured ? 'Set' : 'Not set'}
                         </div>
                       </div>
                     </div>

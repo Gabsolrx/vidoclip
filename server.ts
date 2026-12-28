@@ -39,7 +39,6 @@ import {
 import {
   handleMediaAnalyze,
   handleMediaDownload,
-  hasYouTubeCookiesConfigured,
   SafeUrlCheck,
   stopMediaDownloaderTimers,
 } from './src/server/mediaDownloader';
@@ -711,7 +710,7 @@ function logStartupEnvironmentReadiness(
   }
 
   console.log(
-    `[Config] mode=${IS_PRODUCTION ? 'production' : 'development'}, sessionStore=${sessionStoreMode}, supabase=${sbSummary.configured}, serviceRole=${sbSummary.hasServiceRoleKey}, hydrated=${sbHydrated}, aiHistoryHydrated=${aiHydrated}, youtubeCookies=${hasYouTubeCookiesConfigured()}, pollinations=${isPollinationsConfigured()}, corsOrigins=${buildAllowedCorsOrigins().size}`
+    `[Config] mode=${IS_PRODUCTION ? 'production' : 'development'}, sessionStore=${sessionStoreMode}, supabase=${sbSummary.configured}, serviceRole=${sbSummary.hasServiceRoleKey}, hydrated=${sbHydrated}, aiHistoryHydrated=${aiHydrated}, pollinations=${isPollinationsConfigured()}, corsOrigins=${buildAllowedCorsOrigins().size}`
   );
 }
 
@@ -1021,7 +1020,6 @@ async function startServer() {
         supabaseConnected: configSummary.supabaseConnected,
         supabaseServiceRoleConfigured: sbSummary.hasServiceRoleKey,
         supabaseAnonConfigured: sbSummary.hasAnonKey,
-        youtubeCookiesConfigured: hasYouTubeCookiesConfigured(),
         pollinationsConfigured: isPollinationsConfigured(),
         isCustomAdminPasscode: isCustomAdminPasscodeSet(),
         needsAdminSetup: needsAdminSetup(),
@@ -1225,7 +1223,6 @@ async function startServer() {
         isEnvAdminPasscodeLocked: isEnvAdminPasscodeLocked(),
         supabaseStatus: {
           ...sbSummary,
-          youtubeCookiesConfigured: hasYouTubeCookiesConfigured(),
         },
         limits: {
           ...CONFIG,

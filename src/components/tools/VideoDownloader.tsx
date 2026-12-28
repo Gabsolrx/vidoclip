@@ -3,9 +3,7 @@ import {
   ArrowRight,
   Clipboard,
   Download,
-  ExternalLink,
   Film,
-  ListVideo,
   Loader2,
   Music,
   Play,
@@ -38,14 +36,13 @@ interface ActiveDownloadState {
   errorMessage?: string;
 }
 
-type ResultTab = 'video' | 'audio' | 'playlist';
+type ResultTab = 'video' | 'audio';
 
 function detectPlatformFromInput(raw: string): Platform | null {
   const lower = raw.toLowerCase();
-  if (lower.includes('youtube.com') || lower.includes('youtu.be')) return 'youtube';
+  if (lower.includes('facebook.com') || lower.includes('fb.watch') || lower.includes('fb.com')) return 'facebook';
   if (lower.includes('tiktok.com')) return 'tiktok';
   if (lower.includes('instagram.com')) return 'instagram';
-  if (lower.includes('facebook.com') || lower.includes('fb.watch') || lower.includes('fb.com')) return 'facebook';
   if (lower.includes('x.com') || lower.includes('twitter.com') || lower.includes('t.co/')) return 'twitter';
   if (/\.(mp4|webm|mov|m4a|mp3|ogg|wav)(\?|$)/i.test(lower)) return 'direct';
   if (/^https?:\/\//i.test(lower)) return 'direct';
@@ -92,7 +89,7 @@ function formatCompactStreamTitle(stream: VideoStreamOption): { primary: string;
 
 export const VideoDownloader: React.FC = () => {
   const { addToast, addJob, jobs, removeJob, navigateTo, authToken, setAuthToken } = useApp();
-  const [selectedPlatform, setSelectedPlatform] = useState<Platform>('youtube');
+  const [selectedPlatform, setSelectedPlatform] = useState<Platform>('facebook');
   const [urlInput, setUrlInput] = useState('');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
@@ -138,10 +135,9 @@ export const VideoDownloader: React.FC = () => {
   }, [downloadedJobs.length]);
 
   const platforms: { id: Platform; name: string; placeholder: string }[] = [
-    { id: 'youtube', name: 'YouTube', placeholder: 'Paste your video link here (youtube.com, youtu.be, /shorts)' },
+    { id: 'facebook', name: 'Facebook', placeholder: 'Paste Facebook Watch, Reel, or video link (facebook.com, fb.watch)' },
     { id: 'tiktok', name: 'TikTok', placeholder: 'Paste TikTok link (tiktok.com/@user/video/...)' },
     { id: 'instagram', name: 'Instagram', placeholder: 'Paste Instagram Reel or Post link' },
-    { id: 'facebook', name: 'Facebook', placeholder: 'Paste Facebook Watch or video link' },
     { id: 'twitter', name: 'X / Twitter', placeholder: 'Paste X / Twitter status video link' },
     { id: 'direct', name: 'Direct URL', placeholder: 'Paste any direct MP4, WebM, M4A, or MP3 link' },
   ];
@@ -278,20 +274,12 @@ export const VideoDownloader: React.FC = () => {
         setActiveTab('video');
       } else if (hasAudio) {
         setActiveTab('audio');
-      } else if (data.playlistItems && data.playlistItems.length > 0) {
-        setActiveTab('playlist');
       } else {
         setActiveTab('video');
       }
 
       if (streams.length > 0) {
         addToast('success', 'Formats ready', `Found ${streams.length} downloadable formats.`);
-      } else if (data.platform === 'youtube') {
-        addToast(
-          'info',
-          'YouTube info loaded',
-          'Direct download is restricted for third-party YouTube videos. Official links are below.'
-        );
       } else if (data.restrictionNotice) {
         addToast('warning', 'Stream restricted', 'See details below.');
       }
@@ -561,7 +549,6 @@ export const VideoDownloader: React.FC = () => {
   const canUseWebShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
   const displayedStreams = activeTab === 'audio' ? audioStreams : videoStreams;
-  const hasPlaylist = Boolean(analysisResult?.playlistItems && analysisResult.playlistItems.length > 0);
   const hasStreams = Boolean(analysisResult?.availableStreams && analysisResult.availableStreams.length > 0);
 
   return (
@@ -573,7 +560,7 @@ export const VideoDownloader: React.FC = () => {
             Online Video Downloader
           </h1>
           <p className="text-sm sm:text-base text-[#A6B2C8] leading-relaxed">
-            Paste a public TikTok, Instagram, Facebook, X/Twitter, or direct media URL to save MP4 or MP3 straight to your device, or inspect public YouTube links.
+            Paste a public Facebook, TikTok, Instagram, X/Twitter, or direct media URL to save MP4 or MP3 straight to your device and phone gallery.
           </p>
         </div>
 
@@ -705,25 +692,10 @@ export const VideoDownloader: React.FC = () => {
                     <span>Audio</span>
                   </button>
                 )}
-                {hasPlaylist && (
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('playlist')}
-                    className={`inline-flex items-center gap-2 pb-2.5 px-2 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
-                      activeTab === 'playlist'
-                        ? 'text-[#22D3EE] border-[#22D3EE]'
-                        : 'text-[#A6B2C8] border-transparent hover:text-[#F8FAFC]'
-                    }`}
-                  >
-                    <ListVideo className="w-4 h-4" />
-                    <span>Playlist</span>
-                  </button>
-                )}
               </div>
 
               {/* Tab Content: Clean Format Rows */}
-              {activeTab !== 'playlist' && (
-                <div className="divide-y divide-white/10">
+              <div className="divide-y divide-white/10">
                   {displayedStreams.map(({ stream, idx }) => {
                     const streamKey = `${stream.quality}-${idx}`;
                     const dl = downloads[streamKey];
@@ -845,8 +817,7 @@ export const VideoDownloader: React.FC = () => {
                       </div>
                     );
                   })}
-                </div>
-              )}
+              </div>
             </div>
           )}
 
@@ -894,18 +865,6 @@ export const VideoDownloader: React.FC = () => {
                 )}
                 <span>·</span>
                 <span className="uppercase text-[#22D3EE] font-semibold">{analysisResult.platform}</span>
-                {analysisResult.isShort && (
-                  <>
-                    <span>·</span>
-                    <span>Shorts</span>
-                  </>
-                )}
-                {analysisResult.isPlaylist && (
-                  <>
-                    <span>·</span>
-                    <span>Playlist{analysisResult.playlistCount ? ` (${analysisResult.playlistCount})` : ''}</span>
-                  </>
-                )}
                 {analysisResult.metadata?.views && (
                   <>
                     <span>·</span>
@@ -932,76 +891,15 @@ export const VideoDownloader: React.FC = () => {
             </div>
           </div>
 
-          {/* Restriction Notice + Official YouTube Options */}
+          {/* Restriction Notice when Public Stream is Unavailable */}
           {analysisResult.restrictionNotice && !hasStreams && (
-            <div className="pt-4 border-t border-white/10 space-y-3 text-center">
+            <div className="pt-4 border-t border-white/10 space-y-2 text-center">
               <div className="text-xs sm:text-sm font-semibold text-amber-300">
-                Direct Download Restricted on YouTube
+                Public Stream Unavailable
               </div>
               <p className="text-xs text-[#A6B2C8] leading-relaxed max-w-lg mx-auto">
                 {analysisResult.restrictionNotice}
               </p>
-
-              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
-                {isSafeHttpUrl(analysisResult.officialWatchUrl) && (
-                  <a
-                    href={analysisResult.officialWatchUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0E1425] hover:bg-[#172139] border border-white/15 text-[#F8FAFC] text-xs font-semibold transition-colors whitespace-nowrap"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span>Watch on YouTube</span>
-                  </a>
-                )}
-                {isSafeHttpUrl(analysisResult.creatorStudioUrl) && (
-                  <a
-                    href={analysisResult.creatorStudioUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0E1425] hover:bg-[#172139] border border-[#22D3EE]/35 text-[#22D3EE] text-xs font-semibold transition-colors whitespace-nowrap"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span>YouTube Studio (Creator)</span>
-                  </a>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* YouTube Playlist Items */}
-          {hasPlaylist && (activeTab === 'playlist' || !hasStreams) && (
-            <div className="space-y-3 pt-4 border-t border-white/10">
-              <div className="flex items-center justify-between gap-2">
-                <h4 className="text-xs sm:text-sm font-semibold text-[#F8FAFC]">
-                  Playlist Videos {analysisResult.playlistTitle ? `— ${analysisResult.playlistTitle}` : ''}
-                </h4>
-                <span className="text-[11px] text-[#A6B2C8] whitespace-nowrap">Tap to inspect</span>
-              </div>
-              <div className="divide-y divide-white/10 max-h-64 overflow-y-auto">
-                {analysisResult.playlistItems!.map((item) => (
-                  <button
-                    key={item.videoId}
-                    type="button"
-                    onClick={() => {
-                      setUrlInput(item.url);
-                      void analyzeSpecificUrl(item.url);
-                    }}
-                    className="w-full flex items-center gap-3 py-2.5 hover:bg-white/[0.03] px-1 rounded-lg text-left transition-colors cursor-pointer"
-                  >
-                    <img
-                      src={item.thumbnail}
-                      alt={item.title}
-                      referrerPolicy="no-referrer"
-                      className="w-16 h-10 rounded-md object-cover bg-[#080B16] shrink-0"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-semibold text-[#F8FAFC] truncate">{item.title}</div>
-                      {item.author && <div className="text-[11px] text-[#A6B2C8] truncate">{item.author}</div>}
-                    </div>
-                  </button>
-                ))}
-              </div>
             </div>
           )}
         </section>
@@ -1156,7 +1054,7 @@ export const VideoDownloader: React.FC = () => {
             <div className="text-xs font-bold text-[#22D3EE] tabular-nums">01</div>
             <h4 className="font-semibold text-[#F8FAFC] text-sm">Paste a Public Link</h4>
             <p className="text-xs text-[#A6B2C8] leading-relaxed">
-              Paste a TikTok, Instagram, Facebook, X/Twitter, direct MP4/MP3 link, or YouTube URL and submit.
+              Paste a Facebook, TikTok, Instagram, X/Twitter, or direct MP4/MP3 link and submit.
             </p>
           </div>
 

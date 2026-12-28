@@ -289,7 +289,7 @@ export const HomePage: React.FC = () => {
                     Social Media Video Downloader
                   </h3>
                   <p className="text-[11px] text-[#A6B2C8] mt-1 leading-snug">
-                    Download public videos up to 4K Ultra HD from YouTube, TikTok, Instagram, Facebook, and X directly to your device and phone gallery.
+                    Download public videos up to 4K Ultra HD from Facebook, TikTok, Instagram, X/Twitter, and direct links directly to your device and phone gallery.
                   </p>
                 </div>
               </div>

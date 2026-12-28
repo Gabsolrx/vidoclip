@@ -22,15 +22,6 @@ export interface StreamOption {
   requiresAuth?: boolean;
 }
 
-export interface YouTubePlaylistItem {
-  videoId: string;
-  title: string;
-  author?: string;
-  duration?: string;
-  thumbnail: string;
-  url: string;
-}
-
 export interface VerifiedSessionContext {
   role: 'admin' | 'user';
   sub: string;
@@ -82,20 +73,6 @@ interface CobaltCacheEntry {
 }
 const cobaltCache = new Map<string, CobaltCacheEntry>();
 const COBALT_CACHE_TTL_MS = 8 * 60 * 1000;
-
-/**
- * Checks whether YOUTUBE_COOKIES is configured in server environment secrets.
- * Its value is NEVER logged, serialized, returned in responses, or sent to third-party APIs.
- */
-export function hasYouTubeCookiesConfigured(): boolean {
-  for (const [k, v] of Object.entries(process.env)) {
-    const upper = k.toUpperCase();
-    if ((upper === 'YOUTUBE_COOKIES' || upper === 'YOUTUBE_COOKIE') && (v || '').trim().length > 0) {
-      return true;
-    }
-  }
-  return false;
-}
 
 function isPrivateOrReservedIp(ip: string): boolean {
   const clean = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -325,134 +302,6 @@ export function formatDurationSeconds(sec?: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-function parseIso8601Duration(iso?: string): number {
-  if (!iso || typeof iso !== 'string') return 0;
-  const match = iso.match(/^P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/i);
-  if (!match) return 0;
-  const days = Number(match[1] || 0);
-  const hours = Number(match[2] || 0);
-  const mins = Number(match[3] || 0);
-  const secs = Math.floor(Number(match[4] || 0));
-  return days * 86400 + hours * 3600 + mins * 60 + secs;
-}
-
-interface ParsedYouTubeTarget {
-  urlType: 'standard' | 'shorts' | 'playlist';
-  videoId?: string;
-  playlistId?: string;
-  isShort: boolean;
-  isPlaylist: boolean;
-  canonicalWatchUrl: string;
-}
-
-function parseYouTubeUrlTarget(parsed: URL): ParsedYouTubeTarget {
-  const host = parsed.hostname.toLowerCase();
-  const pathname = parsed.pathname;
-
-  if (!isYouTubeDomain(host) || host.endsWith('.googlevideo.com')) {
-    throw new Error('Please enter a valid YouTube video, YouTube Shorts, or YouTube playlist URL.');
-  }
-
-  let videoId: string | undefined;
-  let isShort = false;
-
-  if (host === 'youtu.be' || host === 'www.youtu.be') {
-    const seg = pathname.slice(1).split('/')[0]?.trim();
-    if (seg) videoId = seg;
-  } else if (pathname.startsWith('/shorts/')) {
-    isShort = true;
-    const seg = pathname.split('/shorts/')[1]?.split(/[/?#]/)[0]?.trim();
-    if (seg) videoId = seg;
-  } else if (pathname.startsWith('/embed/')) {
-    const seg = pathname.split('/embed/')[1]?.split(/[/?#]/)[0]?.trim();
-    if (seg) videoId = seg;
-  } else if (pathname.startsWith('/live/')) {
-    const seg = pathname.split('/live/')[1]?.split(/[/?#]/)[0]?.trim();
-    if (seg) videoId = seg;
-  } else if (parsed.searchParams.has('v')) {
-    videoId = parsed.searchParams.get('v')?.trim() || undefined;
-  }
-
-  if (videoId && !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
-    throw new Error('Invalid YouTube video ID. Standard YouTube video and Shorts IDs must be 11 characters.');
-  }
-
-  const rawList = parsed.searchParams.get('list')?.trim();
-  let playlistId: string | undefined;
-  if (rawList) {
-    if (!/^[a-zA-Z0-9_-]{10,80}$/.test(rawList)) {
-      throw new Error('Invalid YouTube playlist ID format.');
-    }
-    playlistId = rawList;
-  }
-
-  if (pathname.startsWith('/playlist') && !playlistId) {
-    throw new Error('Invalid YouTube playlist URL. Missing a valid ?list= playlist identifier.');
-  }
-
-  if (!videoId && !playlistId) {
-    throw new Error(
-      'Unable to detect a YouTube video, Shorts, or playlist ID. Please paste a full YouTube watch, Shorts, or playlist URL.'
-    );
-  }
-
-  const isPlaylist = Boolean(playlistId && (!videoId || pathname.startsWith('/playlist') || parsed.searchParams.has('list')));
-  const urlType: ParsedYouTubeTarget['urlType'] = isShort
-    ? 'shorts'
-    : !videoId && playlistId
-    ? 'playlist'
-    : 'standard';
-
-  const canonicalWatchUrl =
-    urlType === 'playlist' && playlistId
-      ? `https://www.youtube.com/playlist?list=${playlistId}`
-      : isShort && videoId
-      ? `https://www.youtube.com/shorts/${videoId}`
-      : `https://www.youtube.com/watch?v=${videoId}${playlistId ? `&list=${playlistId}` : ''}`;
-
-  return {
-    urlType,
-    videoId,
-    playlistId,
-    isShort,
-    isPlaylist,
-    canonicalWatchUrl,
-  };
-}
-
-async function fetchYouTubeOEmbed(
-  targetUrl: string,
-  fallbackVideoId?: string
-): Promise<{ title?: string; author?: string; channelUrl?: string; thumbnail?: string }> {
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 5000);
-    const res = await fetch(
-      `https://www.youtube.com/oembed?url=${encodeURIComponent(targetUrl)}&format=json`,
-      { signal: ctrl.signal, headers: { 'User-Agent': DEFAULT_UA } }
-    );
-    clearTimeout(timer);
-    if (!res.ok) {
-      return fallbackVideoId
-        ? { thumbnail: `https://i.ytimg.com/vi/${fallbackVideoId}/hqdefault.jpg` }
-        : {};
-    }
-    const data: any = await res.json();
-    return {
-      title: typeof data.title === 'string' ? data.title : undefined,
-      author: typeof data.author_name === 'string' ? data.author_name : undefined,
-      channelUrl: sanitizeImageUrl(data.author_url) || undefined,
-      thumbnail:
-        sanitizeImageUrl(data.thumbnail_url) ||
-        (fallbackVideoId ? `https://i.ytimg.com/vi/${fallbackVideoId}/hqdefault.jpg` : ''),
-    };
-  } catch {
-    return fallbackVideoId
-      ? { thumbnail: `https://i.ytimg.com/vi/${fallbackVideoId}/hqdefault.jpg` }
-      : {};
-  }
-}
-
 // =========================================================================
 // Open-Source Cobalt Multi-Instance Router Client (https://dwnld.nichind.dev/)
 // =========================================================================
@@ -467,7 +316,6 @@ async function queryCobalt(
   targetUrl: string,
   options: {
     videoQuality?: '2160' | '1440' | '1080' | '720' | '480' | '360' | 'max';
-    youtubeVideoCodec?: 'h264' | 'vp9' | 'av1';
     downloadMode?: 'auto' | 'audio' | 'mute';
     audioFormat?: 'best' | 'mp3' | 'ogg' | 'wav' | 'opus';
     audioBitrate?: string;
@@ -751,386 +599,6 @@ async function probeUrlAlive(url: string, headers?: Record<string, string>, sign
   } catch {
     return false;
   }
-}
-
-// =========================================================================
-// Official YouTube Data API v3 & Unauthenticated Public Metadata Fetchers
-// (Strictly NEVER sends YOUTUBE_COOKIES or bypasses YouTube restrictions)
-// =========================================================================
-function decodeXmlEntities(text: string): string {
-  return text
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
-}
-
-function formatCompactCount(raw?: string | number): string | undefined {
-  const num = Number(raw);
-  if (!Number.isFinite(num) || num <= 0) return undefined;
-  return new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(num);
-}
-
-interface YouTubeVideoMeta {
-  title?: string;
-  author?: string;
-  channelUrl?: string;
-  durationSec?: number;
-  thumbnail?: string;
-  views?: string;
-  publishedAt?: string;
-  license?: string;
-  category?: string;
-  dataSource: string;
-}
-
-async function fetchYouTubeDataApiVideo(videoId: string, apiKey: string): Promise<YouTubeVideoMeta | null> {
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 7000);
-    const endpoint = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics,status&id=${encodeURIComponent(
-      videoId
-    )}&key=${encodeURIComponent(apiKey)}`;
-    const res = await fetch(endpoint, { signal: ctrl.signal });
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    const data: any = await res.json();
-    const item = Array.isArray(data?.items) ? data.items[0] : null;
-    if (!item) return null;
-
-    const snippet = item.snippet || {};
-    const thumbs = snippet.thumbnails || {};
-    const thumbUrl =
-      thumbs.maxres?.url || thumbs.standard?.url || thumbs.high?.url || thumbs.medium?.url || thumbs.default?.url;
-    const durationSec = parseIso8601Duration(item.contentDetails?.duration);
-    const licenseRaw = String(item.status?.license || '').toLowerCase();
-
-    return {
-      title: snippet.title || undefined,
-      author: snippet.channelTitle || undefined,
-      channelUrl: snippet.channelId ? `https://www.youtube.com/channel/${snippet.channelId}` : undefined,
-      durationSec: durationSec || undefined,
-      thumbnail: sanitizeImageUrl(thumbUrl) || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-      views: formatCompactCount(item.statistics?.viewCount),
-      publishedAt: typeof snippet.publishedAt === 'string' ? snippet.publishedAt.slice(0, 10) : undefined,
-      license:
-        licenseRaw === 'creativecommons' || licenseRaw === 'creativecommon'
-          ? 'Creative Commons'
-          : 'Standard YouTube License',
-      dataSource: 'YouTube Data API v3',
-    };
-  } catch {
-    return null;
-  }
-}
-
-async function fetchPublicYouTubeVideoMetadata(videoId: string, watchUrl: string): Promise<YouTubeVideoMeta> {
-  const oembed = await fetchYouTubeOEmbed(watchUrl, videoId);
-  let title = oembed.title;
-  let author = oembed.author;
-  let channelUrl = oembed.channelUrl;
-  const thumbnail = oembed.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-  let durationSec = 0;
-  let views: string | undefined;
-  let publishedAt: string | undefined;
-  let category: string | undefined;
-  let license = 'Standard YouTube License';
-
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 7000);
-    // Strict public metadata fetch — NEVER attach YOUTUBE_COOKIES or user session credentials
-    const res = await fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`, {
-      signal: ctrl.signal,
-      headers: {
-        'User-Agent': DEFAULT_UA,
-        'Accept-Language': 'en-US,en;q=0.9',
-      },
-    });
-    clearTimeout(timer);
-    if (res.ok) {
-      const html = await res.text();
-      const isoDur = html.match(/itemprop=["']duration["'][^>]+content=["'](PT[^"']+)["']/i)?.[1];
-      if (isoDur) durationSec = parseIso8601Duration(isoDur);
-
-      if (!durationSec) {
-        const lenMatch = html.match(/"lengthSeconds"\s*:\s*"(\d+)"/);
-        if (lenMatch?.[1]) durationSec = Number(lenMatch[1]) || 0;
-      }
-
-      const viewMatch =
-        html.match(/itemprop=["']interactionCount["'][^>]+content=["'](\d+)["']/i)?.[1] ||
-        html.match(/"viewCount"\s*:\s*"(\d+)"/)?.[1];
-      if (viewMatch) views = formatCompactCount(viewMatch);
-
-      const pubMatch =
-        html.match(/itemprop=["']datePublished["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
-        html.match(/"publishDate"\s*:\s*"([^"]+)"/)?.[1];
-      if (pubMatch) publishedAt = pubMatch.slice(0, 10);
-
-      const catMatch = html.match(/"category"\s*:\s*"([^"]+)"/)?.[1];
-      if (catMatch) category = catMatch;
-
-      if (!title) {
-        const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1];
-        if (ogTitle) title = decodeXmlEntities(ogTitle);
-      }
-
-      if (!author) {
-        const authorMatch = html.match(/"author"\s*:\s*"([^"]+)"/)?.[1];
-        if (authorMatch) author = decodeXmlEntities(authorMatch);
-      }
-
-      const channelIdMatch = html.match(/"channelId"\s*:\s*"(UC[a-zA-Z0-9_-]+)"/)?.[1];
-      if (!channelUrl && channelIdMatch) {
-        channelUrl = `https://www.youtube.com/channel/${channelIdMatch}`;
-      }
-
-      if (/Creative Commons Attribution license/i.test(html)) {
-        license = 'Creative Commons';
-      }
-    }
-  } catch {
-    // Public metadata fallback already populated from oEmbed
-  }
-
-  return {
-    title,
-    author,
-    channelUrl,
-    durationSec: durationSec || undefined,
-    thumbnail,
-    views,
-    publishedAt,
-    license,
-    category,
-    dataSource: 'Official Public Metadata',
-  };
-}
-
-interface YouTubePlaylistMeta {
-  playlistTitle?: string;
-  author?: string;
-  channelUrl?: string;
-  thumbnail?: string;
-  itemCount?: number;
-  items: YouTubePlaylistItem[];
-  dataSource: string;
-}
-
-async function fetchYouTubeDataApiPlaylist(
-  playlistId: string,
-  apiKey: string
-): Promise<YouTubePlaylistMeta | null> {
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 7000);
-    const [plRes, itemsRes] = await Promise.all([
-      fetch(
-        `https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails&id=${encodeURIComponent(
-          playlistId
-        )}&key=${encodeURIComponent(apiKey)}`,
-        { signal: ctrl.signal }
-      ),
-      fetch(
-        `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&maxResults=12&playlistId=${encodeURIComponent(
-          playlistId
-        )}&key=${encodeURIComponent(apiKey)}`,
-        { signal: ctrl.signal }
-      ),
-    ]);
-    clearTimeout(timer);
-    if (!plRes.ok) return null;
-
-    const plJson: any = await plRes.json();
-    const pl = Array.isArray(plJson?.items) ? plJson.items[0] : null;
-    if (!pl) return null;
-
-    const itemsJson: any = itemsRes.ok ? await itemsRes.json() : { items: [] };
-    const rawItems: any[] = Array.isArray(itemsJson?.items) ? itemsJson.items : [];
-    const items: YouTubePlaylistItem[] = rawItems
-      .map((entry): YouTubePlaylistItem | null => {
-        const vid = entry?.contentDetails?.videoId || entry?.snippet?.resourceId?.videoId;
-        if (!vid || !/^[A-Za-z0-9_-]{11}$/.test(vid)) return null;
-        const t = entry?.snippet?.thumbnails || {};
-        const thumb = t.high?.url || t.medium?.url || t.default?.url || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
-        const ownerAuthor = entry?.snippet?.videoOwnerChannelTitle || entry?.snippet?.channelTitle;
-        return {
-          videoId: String(vid),
-          title: String(entry?.snippet?.title || `Video (${vid})`),
-          author: typeof ownerAuthor === 'string' ? ownerAuthor : undefined,
-          thumbnail: sanitizeImageUrl(thumb) || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
-          url: `https://www.youtube.com/watch?v=${vid}`,
-        };
-      })
-      .filter((x): x is YouTubePlaylistItem => x !== null);
-
-    const thumbs = pl.snippet?.thumbnails || {};
-    const plThumb =
-      thumbs.maxres?.url || thumbs.high?.url || thumbs.medium?.url || items[0]?.thumbnail || '';
-
-    return {
-      playlistTitle: pl.snippet?.title || undefined,
-      author: pl.snippet?.channelTitle || undefined,
-      channelUrl: pl.snippet?.channelId ? `https://www.youtube.com/channel/${pl.snippet.channelId}` : undefined,
-      thumbnail: sanitizeImageUrl(plThumb),
-      itemCount: Number(pl.contentDetails?.itemCount) || items.length,
-      items,
-      dataSource: 'YouTube Data API v3',
-    };
-  } catch {
-    return null;
-  }
-}
-
-async function fetchPublicYouTubePlaylist(playlistId: string): Promise<YouTubePlaylistMeta> {
-  const plUrl = `https://www.youtube.com/playlist?list=${encodeURIComponent(playlistId)}`;
-  const [oembed, rssRes] = await Promise.all([
-    fetchYouTubeOEmbed(plUrl),
-    (async () => {
-      try {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 7000);
-        const res = await fetch(
-          `https://www.youtube.com/feeds/videos.xml?playlist_id=${encodeURIComponent(playlistId)}`,
-          { signal: ctrl.signal, headers: { 'User-Agent': DEFAULT_UA } }
-        );
-        clearTimeout(timer);
-        if (!res.ok) return '';
-        return await res.text();
-      } catch {
-        return '';
-      }
-    })(),
-  ]);
-
-  let playlistTitle = oembed.title;
-  let author = oembed.author;
-  let channelUrl = oembed.channelUrl;
-  const items: YouTubePlaylistItem[] = [];
-
-  if (rssRes) {
-    const feedTitleMatch = rssRes.match(/<feed[\s\S]*?<title>([^<]+)<\/title>/i)?.[1];
-    if (!playlistTitle && feedTitleMatch) playlistTitle = decodeXmlEntities(feedTitleMatch);
-
-    const feedAuthorMatch = rssRes.match(/<feed[\s\S]*?<author>\s*<name>([^<]+)<\/name>\s*<uri>([^<]+)<\/uri>/i);
-    if (!author && feedAuthorMatch?.[1]) author = decodeXmlEntities(feedAuthorMatch[1]);
-    if (!channelUrl && feedAuthorMatch?.[2]) channelUrl = sanitizeImageUrl(feedAuthorMatch[2]) || undefined;
-
-    const entryMatches = rssRes.matchAll(/<entry>([\s\S]*?)<\/entry>/gi);
-    for (const m of entryMatches) {
-      if (items.length >= 15) break;
-      const block = m[1];
-      const vid = block.match(/<yt:videoId>([A-Za-z0-9_-]{11})<\/yt:videoId>/i)?.[1];
-      if (!vid) continue;
-      const itemTitle = decodeXmlEntities(block.match(/<title>([^<]+)<\/title>/i)?.[1] || `Video (${vid})`);
-      const itemAuthor = decodeXmlEntities(block.match(/<author>\s*<name>([^<]+)<\/name>/i)?.[1] || author || '');
-      const itemThumb =
-        sanitizeImageUrl(block.match(/<media:thumbnail[^>]+url=["']([^"']+)["']/i)?.[1]) ||
-        `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
-      items.push({
-        videoId: vid,
-        title: itemTitle,
-        author: itemAuthor || undefined,
-        thumbnail: itemThumb,
-        url: `https://www.youtube.com/watch?v=${vid}`,
-      });
-    }
-  }
-
-  return {
-    playlistTitle: playlistTitle || `YouTube Playlist (${playlistId})`,
-    author: author || 'YouTube Creator',
-    channelUrl,
-    thumbnail: oembed.thumbnail || items[0]?.thumbnail || '',
-    itemCount: items.length > 0 ? items.length : undefined,
-    items,
-    dataSource: 'Official Public Metadata',
-  };
-}
-
-// =========================================================================
-// Compliant YouTube Analyzer (Metadata + Shorts + Playlists + Policy Gate)
-// =========================================================================
-async function analyzeYouTube(parsed: URL) {
-  const target = parseYouTubeUrlTarget(parsed);
-  const apiKey = (process.env.YOUTUBE_API_KEY || '').trim();
-  // Read presence strictly without exposing or transmitting YOUTUBE_COOKIES
-  hasYouTubeCookiesConfigured();
-
-  let videoMeta: YouTubeVideoMeta | null = null;
-  let playlistMeta: YouTubePlaylistMeta | null = null;
-
-  if (target.videoId) {
-    videoMeta =
-      (apiKey ? await fetchYouTubeDataApiVideo(target.videoId, apiKey) : null) ||
-      (await fetchPublicYouTubeVideoMetadata(target.videoId, target.canonicalWatchUrl));
-  }
-
-  if (target.playlistId) {
-    playlistMeta =
-      (apiKey ? await fetchYouTubeDataApiPlaylist(target.playlistId, apiKey) : null) ||
-      (await fetchPublicYouTubePlaylist(target.playlistId));
-  }
-
-  if (target.urlType === 'playlist' && (!playlistMeta || (!playlistMeta.playlistTitle && playlistMeta.items.length === 0))) {
-    throw new Error('Could not find public metadata for this YouTube playlist. Verify the playlist is public and the URL is correct.');
-  }
-
-  const title =
-    videoMeta?.title ||
-    playlistMeta?.playlistTitle ||
-    (target.videoId ? `YouTube Video (${target.videoId})` : `YouTube Playlist (${target.playlistId})`);
-  const author = videoMeta?.author || playlistMeta?.author || 'YouTube Creator';
-  const channelUrl = videoMeta?.channelUrl || playlistMeta?.channelUrl;
-  const thumbnail =
-    videoMeta?.thumbnail ||
-    playlistMeta?.thumbnail ||
-    (target.videoId ? `https://i.ytimg.com/vi/${target.videoId}/hqdefault.jpg` : '');
-
-  const duration = target.videoId
-    ? formatDurationSeconds(videoMeta?.durationSec)
-    : playlistMeta?.itemCount
-    ? `${playlistMeta.itemCount} videos`
-    : 'Playlist';
-
-  const isCreativeCommons = videoMeta?.license === 'Creative Commons';
-  const restrictionNotice = isCreativeCommons
-    ? 'This video lists a Creative Commons license on YouTube, but direct extraction from YouTube watch servers is disabled to respect YouTube technical controls. Use the official YouTube page or paste a direct public MP4/WebM/MP3 link instead.'
-    : 'Direct downloading of third-party YouTube videos is restricted under YouTube terms and technical access controls. Use the official YouTube or YouTube Studio links below to watch or download your own uploads, or paste a direct public MP4/WebM/MP3 link to download right away.';
-
-  return {
-    platform: 'youtube',
-    videoId: target.videoId,
-    playlistId: target.playlistId,
-    urlType: target.urlType,
-    isShort: target.isShort,
-    isPlaylist: target.isPlaylist,
-    title,
-    duration,
-    thumbnail,
-    author,
-    channelUrl,
-    originalUrl: target.canonicalWatchUrl,
-    officialWatchUrl: target.canonicalWatchUrl,
-    creatorStudioUrl: 'https://studio.youtube.com/',
-    playlistTitle: playlistMeta?.playlistTitle,
-    playlistCount: playlistMeta?.itemCount,
-    playlistItems: playlistMeta?.items,
-    metadata: {
-      views: videoMeta?.views,
-      publishedAt: videoMeta?.publishedAt,
-      license: videoMeta?.license || 'Standard YouTube License',
-      category: videoMeta?.category,
-      dataSource: videoMeta?.dataSource || playlistMeta?.dataSource || 'Official Public Metadata',
-    },
-    isAuthorized: false,
-    availableStreams: [],
-    legalNotice:
-      'Authorised media only: Vidoclip does not use session cookies or third-party workarounds to bypass YouTube technical controls.',
-    restrictionNotice,
-  };
 }
 
 function append4kAndAudioOptions(
@@ -1923,7 +1391,7 @@ async function analyzeSocialHtml(
       legalNotice: 'Private or login-gated social posts cannot be extracted without authentication.',
       restrictionNotice: `${
         platform === 'instagram' ? 'Instagram' : platform === 'facebook' ? 'Facebook' : 'This site'
-      } marked this post private, deleted, or login-gated. Try another public link from YouTube, TikTok, Facebook, X/Twitter, Instagram, Vimeo, or a direct MP4 URL.`,
+      } marked this post private, deleted, or login-gated. Try another public link from Facebook, TikTok, Instagram, X/Twitter, Vimeo, or a direct MP4 URL.`,
     };
   }
 
@@ -2479,15 +1947,19 @@ export async function handleMediaAnalyze(
   const parsed = safetyCheck.parsedUrl;
   const hostname = parsed.hostname.toLowerCase();
 
-  let detectedPlatform = platform || 'direct';
   if (isYouTubeDomain(hostname)) {
-    detectedPlatform = 'youtube';
+    return res.status(400).json({
+      error: 'YouTube links are not supported. Please paste a public Facebook, TikTok, Instagram, X/Twitter, or direct MP4/WebM/MP3 URL.',
+    });
+  }
+
+  let detectedPlatform = platform || 'direct';
+  if (hostname.includes('facebook.com') || hostname.includes('fb.watch') || hostname.includes('fb.com')) {
+    detectedPlatform = 'facebook';
   } else if (hostname.includes('tiktok.com')) {
     detectedPlatform = 'tiktok';
   } else if (hostname.includes('instagram.com')) {
     detectedPlatform = 'instagram';
-  } else if (hostname.includes('facebook.com') || hostname.includes('fb.watch') || hostname.includes('fb.com')) {
-    detectedPlatform = 'facebook';
   } else if (hostname.includes('x.com') || hostname.includes('twitter.com') || hostname.includes('t.co')) {
     detectedPlatform = 'twitter';
   } else {
@@ -2495,8 +1967,8 @@ export async function handleMediaAnalyze(
   }
 
   try {
-    if (detectedPlatform === 'youtube') {
-      const result = await analyzeYouTube(parsed);
+    if (detectedPlatform === 'facebook' || detectedPlatform === 'instagram') {
+      const result = await analyzeSocialHtml(cleanUrl, detectedPlatform, isSafeUrlFn);
       return res.json(result);
     }
 
@@ -2507,11 +1979,6 @@ export async function handleMediaAnalyze(
 
     if (detectedPlatform === 'twitter') {
       const result = await analyzeTwitter(cleanUrl, parsed);
-      return res.json(result);
-    }
-
-    if (detectedPlatform === 'instagram' || detectedPlatform === 'facebook') {
-      const result = await analyzeSocialHtml(cleanUrl, detectedPlatform, isSafeUrlFn);
       return res.json(result);
     }
 
