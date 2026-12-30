@@ -28,6 +28,7 @@ export const VideoCompressor: React.FC = () => {
   const [preset, setPreset] = useState<CompressionSettings['preset']>(preferences.defaultVideoPreset || 'balanced');
   const [resolutionScale, setResolutionScale] = useState<number>(1.0);
   const [targetBitrateMbps, setTargetBitrateMbps] = useState<number>(1.2);
+  const [bitrateInput, setBitrateInput] = useState<string>('1.2');
   const [includeAudio, setIncludeAudio] = useState<boolean>(true);
   const [fps, setFps] = useState<number>(30);
 
@@ -55,23 +56,31 @@ export const VideoCompressor: React.FC = () => {
         : 2.5;
 
     if (newPreset === 'high') {
+      const val = Number((sourceMbps * 0.72).toFixed(2));
       setResolutionScale(1.0);
-      setTargetBitrateMbps(Number((sourceMbps * 0.72).toFixed(2)));
+      setTargetBitrateMbps(val);
+      setBitrateInput(String(val));
       setFps(30);
       setIncludeAudio(true);
     } else if (newPreset === 'balanced') {
+      const val = Number((sourceMbps * 0.54).toFixed(2));
       setResolutionScale(1.0);
-      setTargetBitrateMbps(Number((sourceMbps * 0.54).toFixed(2)));
+      setTargetBitrateMbps(val);
+      setBitrateInput(String(val));
       setFps(30);
       setIncludeAudio(true);
     } else if (newPreset === 'small') {
+      const val = Number((sourceMbps * 0.36).toFixed(2));
       setResolutionScale(0.75);
-      setTargetBitrateMbps(Number((sourceMbps * 0.36).toFixed(2)));
+      setTargetBitrateMbps(val);
+      setBitrateInput(String(val));
       setFps(24);
       setIncludeAudio(true);
     } else if (newPreset === 'social') {
+      const val = Number((sourceMbps * 0.6).toFixed(2));
       setResolutionScale(1.0);
-      setTargetBitrateMbps(Number((sourceMbps * 0.6).toFixed(2)));
+      setTargetBitrateMbps(val);
+      setBitrateInput(String(val));
       setFps(30);
       setIncludeAudio(true);
     }
@@ -91,7 +100,9 @@ export const VideoCompressor: React.FC = () => {
       setMetadata(meta);
       const sourceMbps = Math.max(0.3, (file.size * 8) / Math.max(0.5, meta.duration) / 1_000_000);
       const ratio = preset === 'high' ? 0.72 : preset === 'small' ? 0.36 : preset === 'social' ? 0.6 : 0.54;
-      setTargetBitrateMbps(Number((sourceMbps * ratio).toFixed(2)));
+      const val = Number((sourceMbps * ratio).toFixed(2));
+      setTargetBitrateMbps(val);
+      setBitrateInput(String(val));
       addToast('success', 'Video loaded', `${meta.width}x${meta.height} • ${formatSeconds(meta.duration)}`);
     } catch {
       addToast('warning', 'Notice', 'Could not read full container metadata, but ready to compress.');
@@ -158,7 +169,7 @@ export const VideoCompressor: React.FC = () => {
       const outFilename = `compressed_${baseName}.${result.extension}`;
       const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-      await saveMediaBlob(jobId, result.blob, {
+      void saveMediaBlob(jobId, result.blob, {
         filename: outFilename,
         mimeType: result.blob.type || 'video/mp4',
         title: outFilename,
@@ -237,9 +248,11 @@ export const VideoCompressor: React.FC = () => {
     if (preset === 'small') ratio = 0.22;
     if (preset === 'social') ratio = 0.55;
     if (preset === 'custom') {
-      const estBitrate = (targetBitrateMbps * 1000000) / 8;
-      const estBytes = estBitrate * metadata.duration;
-      return `~${formatBytes(Math.min(videoFile.size * 0.9, estBytes))}`;
+      const safeMbps = Math.max(0, Number.isFinite(targetBitrateMbps) ? targetBitrateMbps : 0);
+      const effVideoBps = Math.max(16_000, safeMbps * 1_000_000);
+      const audioBps = includeAudio ? (safeMbps <= 0.4 ? 24_000 : 96_000) : 0;
+      const estBytes = ((effVideoBps + audioBps) / 8) * Math.max(0.5, metadata.duration);
+      return safeMbps <= 0 ? `~${formatBytes(estBytes)} (Min)` : `~${formatBytes(estBytes)}`;
     }
     return `~${formatBytes(videoFile.size * ratio)}`;
   };
@@ -529,24 +542,92 @@ export const VideoCompressor: React.FC = () => {
                 />
               </div>
 
-              {/* Bitrate Slider */}
-              <div className="space-y-2">
-                <div className="flex justify-between text-xs font-bold text-[#A6B2C8]">
-                  <span>Target Video Bitrate</span>
-                  <span className="text-[#22D3EE]">{targetBitrateMbps} Mbps</span>
+              {/* Custom Bitrate Input (0 to any number) + Slider */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2 text-xs font-bold text-[#A6B2C8]">
+                  <label htmlFor="video-bitrate-input">Target Video Bitrate (Mbps)</label>
+                  <span className="text-[#22D3EE]">
+                    {targetBitrateMbps <= 0 ? '0 Mbps (Ultra-Min 16k)' : `${targetBitrateMbps} Mbps`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <input
+                      id="video-bitrate-input"
+                      type="number"
+                      min="0"
+                      step="any"
+                      inputMode="decimal"
+                      placeholder="0 or any Mbps (e.g. 0.5, 2.5, 15)"
+                      value={bitrateInput}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setBitrateInput(raw);
+                        if (raw.trim() === '') {
+                          setTargetBitrateMbps(0);
+                          setPreset('custom');
+                          return;
+                        }
+                        const parsed = parseFloat(raw);
+                        if (Number.isFinite(parsed) && parsed >= 0) {
+                          setTargetBitrateMbps(parsed);
+                          setPreset('custom');
+                        }
+                      }}
+                      onBlur={() => {
+                        const parsed = parseFloat(bitrateInput);
+                        const normalized = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+                        setTargetBitrateMbps(normalized);
+                        setBitrateInput(String(normalized));
+                      }}
+                      className="w-full px-3.5 py-2 pr-14 rounded-xl bg-[#0E1425] border border-white/15 focus:border-[#22D3EE] focus:outline-none text-sm font-bold text-[#F8FAFC]"
+                    />
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-bold text-[#A6B2C8] pointer-events-none">
+                      Mbps
+                    </span>
+                  </div>
                 </div>
                 <input
                   type="range"
-                  min="0.5"
-                  max="6.0"
-                  step="0.1"
-                  value={targetBitrateMbps}
+                  min="0"
+                  max="20"
+                  step="0.05"
+                  value={Math.min(20, Math.max(0, targetBitrateMbps))}
                   onChange={(e) => {
-                    setTargetBitrateMbps(parseFloat(e.target.value));
+                    const val = parseFloat(e.target.value);
+                    setTargetBitrateMbps(val);
+                    setBitrateInput(String(val));
                     setPreset('custom');
                   }}
                   className="w-full accent-[#8B5CF6] cursor-pointer"
                 />
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {[
+                    { label: '0 (Min)', val: 0 },
+                    { label: '0.5', val: 0.5 },
+                    { label: '1.5', val: 1.5 },
+                    { label: '3', val: 3 },
+                    { label: '6', val: 6 },
+                    { label: '12', val: 12 },
+                  ].map((chip) => (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      onClick={() => {
+                        setTargetBitrateMbps(chip.val);
+                        setBitrateInput(String(chip.val));
+                        setPreset('custom');
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                        preset === 'custom' && targetBitrateMbps === chip.val
+                          ? 'bg-[#22D3EE]/20 border-[#22D3EE] text-[#22D3EE]'
+                          : 'bg-[#0E1425] border-white/10 text-[#A6B2C8] hover:text-white'
+                      }`}
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               {/* Audio Toggle */}

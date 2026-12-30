@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { DropZone } from '../common/DropZone';
 import { useApp } from '../../context/AppContext';
 import { ImageEditorSettings } from '../../types/media';
@@ -18,6 +18,7 @@ export const ImageEditor: React.FC = () => {
   const [originalUrl, setOriginalUrl] = useState<string | null>(null);
   const [processedResult, setProcessedResult] = useState<ProcessedImageResult | null>(null);
   const [isComparingOriginal, setIsComparingOriginal] = useState(false);
+  const decodedImgRef = useRef<{ url: string; img: HTMLImageElement } | null>(null);
 
   // Settings
   const initialSettings: ImageEditorSettings = {
@@ -122,7 +123,18 @@ export const ImageEditor: React.FC = () => {
     let isMounted = true;
     const render = async () => {
       try {
-        const result = await processImage(originalUrl, settings, imageFile?.name || 'photo.jpg');
+        let cached = decodedImgRef.current?.url === originalUrl ? decodedImgRef.current.img : null;
+        if (!cached) {
+          cached = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.onload = () => resolve(img);
+            img.onerror = () => reject(new Error('Failed to load image source.'));
+            img.src = originalUrl;
+          });
+          decodedImgRef.current = { url: originalUrl, img: cached };
+        }
+        const result = await processImage(originalUrl, settings, imageFile?.name || 'photo.jpg', cached);
         if (isMounted) {
           setProcessedResult(result);
         }
@@ -131,7 +143,7 @@ export const ImageEditor: React.FC = () => {
       }
     };
 
-    const timeout = setTimeout(render, 60);
+    const timeout = setTimeout(render, 40);
     return () => {
       isMounted = false;
       clearTimeout(timeout);
@@ -150,15 +162,11 @@ export const ImageEditor: React.FC = () => {
     });
 
     const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    try {
-      await saveMediaBlob(jobId, blob, {
-        filename: processedResult.filename,
-        mimeType: blob.type || settings.exportFormat,
-        title: processedResult.filename,
-      });
-    } catch {
-      // Ignore IndexedDB conversion error
-    }
+    void saveMediaBlob(jobId, blob, {
+      filename: processedResult.filename,
+      mimeType: blob.type || settings.exportFormat,
+      title: processedResult.filename,
+    }).catch(() => {});
 
     addJob({
       id: jobId,

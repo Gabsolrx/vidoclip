@@ -1794,10 +1794,11 @@ export async function replaceImageBackgroundServer(params: {
       await runFfmpegLocal(
         [
           '-y',
+          '-threads', '0',
           '-i', bgPath,
           '-i', fgPath,
           '-filter_complex',
-          `[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}[bg];[1:v]scale=${fgScaledW}:${fgScaledH}:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2+(${dx}):(H-h)/2+(${dy}):format=auto,format=rgba`,
+          `[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase:flags=bilinear,crop=${width}:${height}[bg];[1:v]scale=${fgScaledW}:${fgScaledH}:flags=bilinear[fg];[bg][fg]overlay=(W-w)/2+(${dx}):(H-h)/2+(${dy}):format=auto,format=rgba`,
           '-frames:v', '1',
           outPath,
         ],
@@ -1810,11 +1811,12 @@ export async function replaceImageBackgroundServer(params: {
       await runFfmpegLocal(
         [
           '-y',
+          '-threads', '0',
           '-f', 'lavfi',
           '-i', `color=c=0x${safeHex}:s=${width}x${height}:d=1`,
           '-i', fgPath,
           '-filter_complex',
-          `[1:v]scale=${fgScaledW}:${fgScaledH}:flags=lanczos[fg];[0:v][fg]overlay=(W-w)/2+(${dx}):(H-h)/2+(${dy}):format=auto,format=rgba`,
+          `[1:v]scale=${fgScaledW}:${fgScaledH}:flags=bilinear[fg];[0:v][fg]overlay=(W-w)/2+(${dx}):(H-h)/2+(${dy}):format=auto,format=rgba`,
           '-frames:v', '1',
           outPath,
         ],
@@ -1890,16 +1892,16 @@ async function normalizeAndExtendVideo(
         : 0;
     const styleEq = getStyleFilterChain(style);
 
-    const args: string[] = ['-y'];
+    const args: string[] = ['-y', '-threads', '0'];
     if (loopsNeeded > 0) args.push('-stream_loop', String(Math.min(5, loopsNeeded)));
     args.push(
       '-i', rawVideoPath,
       '-t', String(desiredDurationSec),
-      '-vf', `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${targetW}:${targetH},${styleEq},setsar=1,format=yuv420p`,
+      '-vf', `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${targetW}:${targetH},${styleEq},setsar=1,format=yuv420p`,
       '-r', '30',
       '-c:v', 'libx264',
-      '-preset', 'fast',
-      '-crf', '19',
+      '-preset', 'veryfast',
+      '-crf', '20',
       '-an',
       '-movflags', '+faststart',
       '-f', 'mp4',
@@ -2003,8 +2005,8 @@ async function renderHighQualityMotionFromImage(params: {
 
     const fps = 30;
     const totalFrames = Math.max(60, Math.round(params.durationSec * fps));
-    const superW = params.targetW * 2;
-    const superH = params.targetH * 2;
+    const superW = Math.round((params.targetW * 1.5) / 2) * 2;
+    const superH = Math.round((params.targetH * 1.5) / 2) * 2;
 
     let zExpr = `1+0.14*(on/${totalFrames})`;
     let xExpr = 'iw/2-(iw/zoom/2)';
@@ -2039,7 +2041,7 @@ async function renderHighQualityMotionFromImage(params: {
 
     const styleEq = getStyleFilterChain(params.style);
     const vf = [
-      `scale=${superW}:${superH}:force_original_aspect_ratio=increase:flags=lanczos`,
+      `scale=${superW}:${superH}:force_original_aspect_ratio=increase:flags=bilinear`,
       `crop=${superW}:${superH}`,
       `zoompan=z='${zExpr}':x='${xExpr}':y='${yExpr}':d=${totalFrames}:s=${params.targetW}x${params.targetH}:fps=${fps}`,
       styleEq,
@@ -2050,13 +2052,14 @@ async function renderHighQualityMotionFromImage(params: {
     await runFfmpegLocal(
       [
         '-y',
+        '-threads', '0',
         '-loop', '1',
         '-i', inImg,
         '-vf', vf,
         '-t', String(params.durationSec),
         '-c:v', 'libx264',
-        '-preset', 'fast',
-        '-crf', '18',
+        '-preset', 'veryfast',
+        '-crf', '19',
         '-an',
         '-movflags', '+faststart',
         '-f', 'mp4',

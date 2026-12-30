@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
 import {
   saveMediaBlob,
@@ -192,6 +192,7 @@ export const BackgroundRemover: React.FC = () => {
   const [isDragging, setIsDragging] = useState(false);
 
   const [history, setHistory] = useState<RemovedBgEntry[]>([]);
+  const imgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
 
   useEffect(() => {
     apiFetch('/api/ai/status')
@@ -222,7 +223,16 @@ export const BackgroundRemover: React.FC = () => {
     }
 
     try {
-      const fgImg = await loadImage(cutoutDataUrl);
+      const getCachedImage = async (src: string) => {
+        const hit = imgCacheRef.current.get(src);
+        if (hit && hit.complete && hit.naturalWidth > 0) return hit;
+        const loaded = await loadImage(src);
+        if (imgCacheRef.current.size > 6) imgCacheRef.current.clear();
+        imgCacheRef.current.set(src, loaded);
+        return loaded;
+      };
+
+      const fgImg = await getCachedImage(cutoutDataUrl);
       const canvas = document.createElement('canvas');
       canvas.width = fgImg.naturalWidth || cutoutMeta?.width || 1024;
       canvas.height = fgImg.naturalHeight || cutoutMeta?.height || 1024;
@@ -246,7 +256,7 @@ export const BackgroundRemover: React.FC = () => {
       } else if (backdropMode === 'template') {
         drawTemplateBackdrop(ctx, canvas.width, canvas.height, templateId);
       } else if ((backdropMode === 'image' || backdropMode === 'ai') && customBackdropUrl) {
-        const bgImg = await loadImage(customBackdropUrl);
+        const bgImg = await getCachedImage(customBackdropUrl);
         const scale = Math.max(
           canvas.width / (bgImg.naturalWidth || 1),
           canvas.height / (bgImg.naturalHeight || 1)
@@ -281,7 +291,10 @@ export const BackgroundRemover: React.FC = () => {
   ]);
 
   useEffect(() => {
-    void compositeOutput();
+    const timer = window.setTimeout(() => {
+      void compositeOutput();
+    }, 40);
+    return () => window.clearTimeout(timer);
   }, [compositeOutput]);
 
   const loadSourceFile = (file: File) => {
@@ -423,7 +436,7 @@ export const BackgroundRemover: React.FC = () => {
       const blob = dataUrlToBlobSync(transparentDataUrl, 'image/png');
       const jobId = payload.jobId || `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-      await saveMediaBlob(jobId, blob, {
+      void saveMediaBlob(jobId, blob, {
         filename: outputName,
         mimeType: 'image/png',
         title: `Background Removed: ${sourceFileName}`,

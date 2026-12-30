@@ -400,7 +400,7 @@ export const VideoDownloader: React.FC = () => {
         const blobUrl = URL.createObjectURL(blob);
         void triggerDeviceSave(blob, stream.url, finalFilename, contentType);
         const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        await saveMediaBlob(jobId, blob, {
+        void saveMediaBlob(jobId, blob, {
           filename: finalFilename,
           mimeType: contentType,
           title: analysisResult?.title || finalFilename,
@@ -502,7 +502,7 @@ export const VideoDownloader: React.FC = () => {
       const blobUrl = URL.createObjectURL(blob);
 
       const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      await saveMediaBlob(jobId, blob, {
+      void saveMediaBlob(jobId, blob, {
         filename: finalFilename,
         mimeType: contentType,
         title: analysisResult?.title || finalFilename,

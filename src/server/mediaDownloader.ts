@@ -2317,12 +2317,12 @@ async function encodeAndServeScaledMp4(
   }
 
   if (!keepNativeResolution && targetHeight > 0) {
-    const scaleFlag = targetHeight >= 2160 ? 'fast_bilinear' : 'bicubic';
+    const scaleFlag = targetHeight >= 1080 ? 'fast_bilinear' : 'bilinear';
     const scaleExpr = `scale='if(gt(iw,ih),-2,${targetHeight})':'if(gt(iw,ih),${targetHeight},-2)':flags=${scaleFlag}`;
     args.push('-vf', scaleExpr);
   }
 
-  const preset = targetHeight >= 2160 ? 'ultrafast' : 'veryfast';
+  const preset = targetHeight >= 1080 ? 'ultrafast' : 'superfast';
   const crf = targetHeight >= 2160 ? '25' : targetHeight >= 1080 ? '22' : '23';
 
   args.push(
@@ -2389,15 +2389,15 @@ async function serveLocalAuthorisedMedia(
     return await runFfmpegToTempAndServe(req, res, args, 'mp3', setDownloadHeaders);
   }
 
-  const args = ['-loglevel', 'error', '-i', resolved];
+  const args = ['-loglevel', 'error', '-threads', '0', '-i', resolved];
   if (targetHeight > 0) {
     args.push(
       '-vf',
-      `scale='if(gt(iw,ih),-2,${targetHeight})':'if(gt(iw,ih),${targetHeight},-2)':flags=bicubic`,
+      `scale='if(gt(iw,ih),-2,${targetHeight})':'if(gt(iw,ih),${targetHeight},-2)':flags=fast_bilinear`,
       '-c:v',
       'libx264',
       '-preset',
-      'veryfast',
+      'superfast',
       '-crf',
       '22',
       '-pix_fmt',
@@ -2422,12 +2422,14 @@ async function serveLocalAuthorisedMedia(
     const fallbackArgs = [
       '-loglevel',
       'error',
+      '-threads',
+      '0',
       '-i',
       resolved,
       '-c:v',
       'libx264',
       '-preset',
-      'veryfast',
+      'superfast',
       '-crf',
       '22',
       '-pix_fmt',

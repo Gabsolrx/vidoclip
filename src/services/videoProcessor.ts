@@ -89,7 +89,11 @@ function compressVideoServerSyncFallback(
       preset: settings.preset || 'balanced',
       resolutionScale: String(settings.resolutionScale ?? 1.0),
       includeAudio: String(settings.includeAudio ?? true),
-      ...(settings.targetBitrateMbps ? { targetBitrateMbps: String(settings.targetBitrateMbps) } : {}),
+      ...(settings.targetBitrateMbps !== undefined &&
+      settings.targetBitrateMbps !== null &&
+      Number.isFinite(settings.targetBitrateMbps)
+        ? { targetBitrateMbps: String(Math.max(0, settings.targetBitrateMbps)) }
+        : {}),
       ...(settings.fps ? { fps: String(settings.fps) } : {}),
     });
 
@@ -192,7 +196,11 @@ export async function compressVideoServer(
     preset: settings.preset || 'balanced',
     resolutionScale: String(settings.resolutionScale ?? 1.0),
     includeAudio: String(settings.includeAudio ?? true),
-    ...(settings.targetBitrateMbps ? { targetBitrateMbps: String(settings.targetBitrateMbps) } : {}),
+    ...(settings.targetBitrateMbps !== undefined &&
+    settings.targetBitrateMbps !== null &&
+    Number.isFinite(settings.targetBitrateMbps)
+      ? { targetBitrateMbps: String(Math.max(0, settings.targetBitrateMbps)) }
+      : {}),
     ...(settings.fps ? { fps: String(settings.fps) } : {}),
   });
 
@@ -277,7 +285,7 @@ export async function compressVideoServer(
     if (abortSignal?.aborted) {
       throw new Error('Compression cancelled by user');
     }
-    await new Promise((r) => setTimeout(r, 500));
+    await new Promise((r) => setTimeout(r, 250));
     if (abortSignal?.aborted) {
       throw new Error('Compression cancelled by user');
     }
@@ -383,11 +391,16 @@ export async function compressVideoClient(
         else if (settings.preset === 'balanced') ratio = 0.54;
         else if (settings.preset === 'small') ratio = 0.35;
         else if (settings.preset === 'social') ratio = 0.60;
-        else if (settings.targetBitrateMbps) {
-          ratio = Math.min(0.8, Math.max(0.2, (settings.targetBitrateMbps * 1000000) / sourceTotalBps));
+        else if (settings.targetBitrateMbps !== undefined && settings.targetBitrateMbps !== null) {
+          if (settings.targetBitrateMbps <= 0) {
+            ratio = 0.05;
+          } else {
+            ratio = Math.min(0.85, Math.max(0.05, (settings.targetBitrateMbps * 1000000) / sourceTotalBps));
+          }
         }
 
-        const videoBitsPerSecond = Math.max(120000, Math.round(sourceTotalBps * ratio - audioReserve));
+        const minBps = settings.preset === 'custom' && (settings.targetBitrateMbps ?? 1) <= 0.15 ? 24000 : 120000;
+        const videoBitsPerSecond = Math.max(minBps, Math.round(sourceTotalBps * ratio - audioReserve));
 
         const canvas = document.createElement('canvas');
         canvas.width = targetWidth;
@@ -566,19 +579,50 @@ export async function extractAudioFromVideo(videoFile: File): Promise<{ blob: Bl
     channels.push(audioBuffer.getChannelData(i));
   }
 
-  while (offset < audioBuffer.length) {
-    for (let i = 0; i < numOfChan; i++) {
-      let sample = Math.max(-1, Math.min(1, channels[i][offset]));
-      sample = (0.5 + sample < 0 ? sample * 32768 : sample * 32767) | 0;
-      view.setInt16(pos, sample, true);
-      pos += 2;
+  const frameCount = audioBuffer.length;
+  const isLittleEndian = new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1;
+  if (isLittleEndian) {
+    const pcm = new Int16Array(outBuffer, 44);
+    let writeIdx = 0;
+    if (numOfChan === 1) {
+      const ch0 = channels[0];
+      for (let s = 0; s < frameCount; s++) {
+        const clamped = ch0[s] < -1 ? -1 : ch0[s] > 1 ? 1 : ch0[s];
+        pcm[writeIdx++] = clamped < 0 ? (clamped * 32768) | 0 : (clamped * 32767) | 0;
+      }
+    } else if (numOfChan === 2) {
+      const ch0 = channels[0];
+      const ch1 = channels[1];
+      for (let s = 0; s < frameCount; s++) {
+        const c0 = ch0[s] < -1 ? -1 : ch0[s] > 1 ? 1 : ch0[s];
+        const c1 = ch1[s] < -1 ? -1 : ch1[s] > 1 ? 1 : ch1[s];
+        pcm[writeIdx++] = c0 < 0 ? (c0 * 32768) | 0 : (c0 * 32767) | 0;
+        pcm[writeIdx++] = c1 < 0 ? (c1 * 32768) | 0 : (c1 * 32767) | 0;
+      }
+    } else {
+      for (let s = 0; s < frameCount; s++) {
+        for (let i = 0; i < numOfChan; i++) {
+          const val = channels[i][s];
+          const clamped = val < -1 ? -1 : val > 1 ? 1 : val;
+          pcm[writeIdx++] = clamped < 0 ? (clamped * 32768) | 0 : (clamped * 32767) | 0;
+        }
+      }
     }
-    offset++;
+  } else {
+    while (offset < frameCount) {
+      for (let i = 0; i < numOfChan; i++) {
+        let sample = Math.max(-1, Math.min(1, channels[i][offset]));
+        sample = (0.5 + sample < 0 ? sample * 32768 : sample * 32767) | 0;
+        view.setInt16(pos, sample, true);
+        pos += 2;
+      }
+      offset++;
+    }
   }
 
   const wavBlob = new Blob([outBuffer], { type: 'audio/wav' });
   const url = URL.createObjectURL(wavBlob);
-  audioContext.close();
+  void audioContext.close().catch(() => {});
 
   return { blob: wavBlob, url, size: wavBlob.size };
 }

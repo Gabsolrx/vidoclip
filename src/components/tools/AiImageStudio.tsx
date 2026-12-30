@@ -324,7 +324,7 @@ export const AiImageStudio: React.FC = () => {
 
       const blob = dataUrlToBlobSync(payload.dataUrl, 'image/png');
 
-      await saveMediaBlob(jobId, blob, {
+      void saveMediaBlob(jobId, blob, {
         filename: cleanName,
         mimeType: blob.type || 'image/png',
         title: activePrompt,

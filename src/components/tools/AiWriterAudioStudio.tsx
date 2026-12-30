@@ -299,7 +299,7 @@ export const AiWriterAudioStudio: React.FC = () => {
 
       const blob = dataUrlToBlobSync(payload.dataUrl, payload.mimeType || 'audio/mpeg');
       const filename = `vidoclip_voice_${Date.now()}.${item.format}`;
-      await saveMediaBlob(item.id, blob, {
+      void saveMediaBlob(item.id, blob, {
         filename,
         mimeType: payload.mimeType || 'audio/mpeg',
         title: clean.slice(0, 60),

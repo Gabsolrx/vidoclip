@@ -217,7 +217,7 @@ export const AiImageEditor: React.FC = () => {
         timestamp: Date.now(),
       };
 
-      await saveMediaBlob(jobId, blob, {
+      void saveMediaBlob(jobId, blob, {
         filename,
         mimeType: 'image/png',
         title: cleanInstruction,

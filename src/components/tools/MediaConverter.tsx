@@ -108,40 +108,47 @@ export const MediaConverter: React.FC = () => {
   const handleConvertAll = async () => {
     setIsConvertingAll(true);
     const updated = [...items];
+    let nextIndex = 0;
+    const workerCount = Math.min(3, Math.max(1, updated.length));
 
-    for (let i = 0; i < updated.length; i++) {
-      if (updated[i].status === 'completed') continue;
-      updated[i].status = 'converting';
-      setItems([...updated]);
+    const runWorker = async () => {
+      while (nextIndex < updated.length) {
+        const i = nextIndex++;
+        if (updated[i].status === 'completed') continue;
+        updated[i] = { ...updated[i], status: 'converting' };
+        setItems([...updated]);
 
-      try {
-        const finished = await convertSingle(updated[i]);
-        updated[i] = finished;
-        const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        try {
+          const finished = await convertSingle(updated[i]);
+          updated[i] = finished;
+          const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-        if (finished.outputBlob) {
-          await saveMediaBlob(jobId, finished.outputBlob, {
-            filename: finished.outputFilename,
-            mimeType: finished.outputBlob.type || finished.targetFormat,
-            title: finished.outputFilename,
+          if (finished.outputBlob) {
+            void saveMediaBlob(jobId, finished.outputBlob, {
+              filename: finished.outputFilename,
+              mimeType: finished.outputBlob.type || finished.targetFormat,
+              title: finished.outputFilename,
+            });
+          }
+
+          addJob({
+            id: jobId,
+            name: finished.outputFilename,
+            type: 'media_convert',
+            originalSize: finished.file.size,
+            compressedSize: finished.outputSize,
+            mimeType: finished.outputBlob?.type || finished.targetFormat,
+            downloadUrl: finished.outputUrl,
+            status: 'completed',
           });
+        } catch {
+          updated[i] = { ...updated[i], status: 'failed' };
         }
-
-        addJob({
-          id: jobId,
-          name: finished.outputFilename,
-          type: 'media_convert',
-          originalSize: finished.file.size,
-          compressedSize: finished.outputSize,
-          mimeType: finished.outputBlob?.type || finished.targetFormat,
-          downloadUrl: finished.outputUrl,
-          status: 'completed',
-        });
-      } catch {
-        updated[i].status = 'failed';
+        setItems([...updated]);
       }
-      setItems([...updated]);
-    }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
     setIsConvertingAll(false);
     addToast('success', 'Conversion Complete!');

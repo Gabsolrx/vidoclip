@@ -315,7 +315,7 @@ export const AiVideoCreator: React.FC = () => {
           sizeBytes: mp4Blob.size,
           createdAt: Date.now(),
         };
-        await saveMediaBlob(jobId, mp4Blob, { filename, mimeType: 'video/mp4', title: clipTitle, thumbnail: thumbUrl });
+        void saveMediaBlob(jobId, mp4Blob, { filename, mimeType: 'video/mp4', title: clipTitle, thumbnail: thumbUrl });
         setCurrentVideo(newClip);
         setHistory((prev) => [newClip, ...prev]);
         addJob({
@@ -373,7 +373,7 @@ export const AiVideoCreator: React.FC = () => {
       let completedJob: any = null;
       const startedAt = Date.now();
       while (Date.now() - startedAt < 180_000) {
-        await new Promise((r) => setTimeout(r, 2000));
+        await new Promise((r) => setTimeout(r, 750));
         if (!mountedRef.current) return;
 
         const pollRes = await apiFetch(`/api/ai/status?jobId=${encodeURIComponent(queuedId)}`, {
@@ -450,7 +450,7 @@ export const AiVideoCreator: React.FC = () => {
         createdAt: Date.now(),
       };
 
-      await saveMediaBlob(queuedId, mp4Blob, {
+      void saveMediaBlob(queuedId, mp4Blob, {
         filename,
         mimeType: 'video/mp4',
         title: clipTitle,

@@ -12,13 +12,12 @@ export interface ProcessedImageResult {
 export async function processImage(
   imageSource: File | Blob | string,
   settings: ImageEditorSettings,
-  originalFilename: string = 'image.jpg'
+  originalFilename: string = 'image.jpg',
+  cachedImg?: HTMLImageElement | null
 ): Promise<ProcessedImageResult> {
   return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-
-    img.onload = () => {
+    let createdObjectUrl: string | null = null;
+    const renderLoadedImg = (img: HTMLImageElement) => {
       try {
         const canvas = document.createElement('canvas');
         const ctx = canvas.getContext('2d');
@@ -84,16 +83,28 @@ export async function processImage(
         }
         ctx.scale(settings.flipH ? -1 : 1, settings.flipV ? -1 : 1);
 
-        // Apply filters
-        const b = 100 + settings.brightness;
-        const c = 100 + settings.contrast;
-        const s = 100 + settings.saturation;
-        const bl = settings.blur;
-        const gr = settings.grayscale;
-        const sep = settings.sepia;
-        const inv = settings.invert;
+        // Apply filters only when non-default (skipping canvas filter pipeline is dramatically faster)
+        const hasFilters =
+          settings.brightness !== 0 ||
+          settings.contrast !== 0 ||
+          settings.saturation !== 0 ||
+          settings.blur !== 0 ||
+          settings.grayscale !== 0 ||
+          settings.sepia !== 0 ||
+          settings.invert !== 0;
 
-        ctx.filter = `brightness(${b}%) contrast(${c}%) saturate(${s}%) blur(${bl}px) grayscale(${gr}%) sepia(${sep}%) invert(${inv}%)`;
+        if (hasFilters) {
+          const b = 100 + settings.brightness;
+          const c = 100 + settings.contrast;
+          const s = 100 + settings.saturation;
+          const bl = settings.blur;
+          const gr = settings.grayscale;
+          const sep = settings.sepia;
+          const inv = settings.invert;
+          ctx.filter = `brightness(${b}%) contrast(${c}%) saturate(${s}%) blur(${bl}px) grayscale(${gr}%) sepia(${sep}%) invert(${inv}%)`;
+        } else {
+          ctx.filter = 'none';
+        }
 
         // Draw cropped image segment centered
         ctx.drawImage(
@@ -179,6 +190,7 @@ export async function processImage(
         // Export to Blob
         canvas.toBlob(
           (blob) => {
+            if (createdObjectUrl) URL.revokeObjectURL(createdObjectUrl);
             if (!blob) {
               return reject(new Error('Failed to generate image blob.'));
             }
@@ -200,16 +212,29 @@ export async function processImage(
           settings.quality
         );
       } catch (err) {
+        if (createdObjectUrl) URL.revokeObjectURL(createdObjectUrl);
         reject(err);
       }
     };
 
-    img.onerror = () => reject(new Error('Failed to load image source.'));
+    if (cachedImg && cachedImg.complete && cachedImg.naturalWidth > 0) {
+      renderLoadedImg(cachedImg);
+      return;
+    }
+
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => renderLoadedImg(img);
+    img.onerror = () => {
+      if (createdObjectUrl) URL.revokeObjectURL(createdObjectUrl);
+      reject(new Error('Failed to load image source.'));
+    };
 
     if (typeof imageSource === 'string') {
       img.src = imageSource;
     } else {
-      img.src = URL.createObjectURL(imageSource);
+      createdObjectUrl = URL.createObjectURL(imageSource);
+      img.src = createdObjectUrl;
     }
   });
 }
@@ -271,6 +296,14 @@ export async function compressSingleImage(
           targetMime = options.format;
         }
 
+        // Reuse one canvas across quality iterations to avoid DOM/GC overhead
+        const workCanvas = document.createElement('canvas');
+        const workCtx = workCanvas.getContext('2d');
+        if (!workCtx) {
+          throw new Error('Unable to create canvas context');
+        }
+        let lastRenderedKey = '';
+
         const encodeAtQuality = (
           q: number,
           w: number,
@@ -278,20 +311,20 @@ export async function compressSingleImage(
           mime: 'image/jpeg' | 'image/webp' | 'image/png' = targetMime
         ): Promise<Blob> => {
           return new Promise((resBlob, rejBlob) => {
-            const canvas = document.createElement('canvas');
-            canvas.width = w;
-            canvas.height = h;
-            const ctx = canvas.getContext('2d');
-            if (!ctx) {
-              rejBlob(new Error('Unable to create canvas context'));
-              return;
+            const renderKey = `${w}x${h}:${mime}`;
+            if (lastRenderedKey !== renderKey) {
+              if (workCanvas.width !== w) workCanvas.width = w;
+              if (workCanvas.height !== h) workCanvas.height = h;
+              if (mime === 'image/jpeg') {
+                workCtx.fillStyle = '#FFFFFF';
+                workCtx.fillRect(0, 0, w, h);
+              } else {
+                workCtx.clearRect(0, 0, w, h);
+              }
+              workCtx.drawImage(img, 0, 0, w, h);
+              lastRenderedKey = renderKey;
             }
-            if (mime === 'image/jpeg') {
-              ctx.fillStyle = '#FFFFFF';
-              ctx.fillRect(0, 0, w, h);
-            }
-            ctx.drawImage(img, 0, 0, w, h);
-            canvas.toBlob(
+            workCanvas.toBlob(
               (b) => (b ? resBlob(b) : rejBlob(new Error('Compression failed'))),
               mime,
               q
@@ -320,12 +353,15 @@ export async function compressSingleImage(
               if (smallestSeen.size <= targetBytes) {
                 return smallestSeen;
               }
-              for (let step = 0; step < 7; step++) {
+              for (let step = 0; step < 6; step++) {
                 const mid = (low + high) / 2;
                 const candidate = await encodeAtQuality(mid, w, h, targetMime);
                 if (candidate.size < smallestSeen.size) smallestSeen = candidate;
                 if (candidate.size <= targetBytes) {
                   bestUnder = candidate;
+                  if (candidate.size >= targetBytes * 0.9) {
+                    return candidate;
+                  }
                   low = mid;
                 } else {
                   high = mid;
@@ -387,5 +423,5 @@ export async function createZipArchive(
   files.forEach((f) => {
     zip.file(f.filename, f.blob);
   });
-  return await zip.generateAsync({ type: 'blob' });
+  return await zip.generateAsync({ type: 'blob', compression: 'STORE' });
 }

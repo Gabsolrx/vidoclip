@@ -64,63 +64,70 @@ export const ImageCompressor: React.FC = () => {
     setIsCompressingAll(true);
 
     const updated = [...batchItems];
+    let nextIndex = 0;
+    const workerCount = Math.min(4, updated.length);
 
-    for (let i = 0; i < updated.length; i++) {
-      const item = updated[i];
-      updated[i] = { ...item, status: 'compressing' };
-      setItems([...updated]);
+    const runWorker = async () => {
+      while (nextIndex < updated.length) {
+        const i = nextIndex++;
+        const item = updated[i];
+        updated[i] = { ...item, status: 'compressing' };
+        setItems([...updated]);
 
-      try {
-        const res = await compressSingleImage(item.file, {
-          format: opts.format,
-          quality: opts.quality,
-          scalePercent: opts.scalePercent,
-          maxWidth: opts.maxWidth > 0 ? opts.maxWidth : undefined,
-          targetSizeKB: opts.targetSizeKB > 0 ? opts.targetSizeKB : undefined,
-        });
+        try {
+          const res = await compressSingleImage(item.file, {
+            format: opts.format,
+            quality: opts.quality,
+            scalePercent: opts.scalePercent,
+            maxWidth: opts.maxWidth > 0 ? opts.maxWidth : undefined,
+            targetSizeKB: opts.targetSizeKB > 0 ? opts.targetSizeKB : undefined,
+          });
 
-        if (item.compressedUrl) {
-          URL.revokeObjectURL(item.compressedUrl);
+          if (item.compressedUrl) {
+            URL.revokeObjectURL(item.compressedUrl);
+          }
+          const compressedUrl = URL.createObjectURL(res.blob);
+
+          updated[i] = {
+            ...item,
+            status: 'completed',
+            compressedBlob: res.blob,
+            compressedSize: res.size,
+            compressedWidth: res.width,
+            compressedHeight: res.height,
+            originalWidth: res.originalWidth,
+            originalHeight: res.originalHeight,
+            compressedUrl,
+            filename: res.filename,
+          };
+
+          const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          void saveMediaBlob(jobId, res.blob, {
+            filename: res.filename,
+            mimeType: res.blob.type || 'image/webp',
+            title: res.filename,
+          });
+
+          addJob({
+            id: jobId,
+            name: res.filename,
+            type: 'image-compress',
+            originalSize: item.originalSize,
+            processedSize: res.size,
+            compressedSize: res.size,
+            mimeType: res.blob.type || 'image/webp',
+            downloadUrl: compressedUrl,
+            status: 'completed',
+          });
+        } catch {
+          updated[i] = { ...item, status: 'failed' };
         }
-        const compressedUrl = URL.createObjectURL(res.blob);
 
-        updated[i] = {
-          ...item,
-          status: 'completed',
-          compressedBlob: res.blob,
-          compressedSize: res.size,
-          compressedWidth: res.width,
-          compressedHeight: res.height,
-          originalWidth: res.originalWidth,
-          originalHeight: res.originalHeight,
-          compressedUrl,
-          filename: res.filename,
-        };
-
-        const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        await saveMediaBlob(jobId, res.blob, {
-          filename: res.filename,
-          mimeType: res.blob.type || 'image/webp',
-          title: res.filename,
-        });
-
-        addJob({
-          id: jobId,
-          name: res.filename,
-          type: 'image-compress',
-          originalSize: item.originalSize,
-          processedSize: res.size,
-          compressedSize: res.size,
-          mimeType: res.blob.type || 'image/webp',
-          downloadUrl: compressedUrl,
-          status: 'completed',
-        });
-      } catch {
-        updated[i] = { ...item, status: 'failed' };
+        setItems([...updated]);
       }
+    };
 
-      setItems([...updated]);
-    }
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
     setIsCompressingAll(false);
     addToast('success', 'Image Compression Complete!', 'Download individual images or all together as a ZIP.');

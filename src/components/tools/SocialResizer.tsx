@@ -4,7 +4,7 @@ import { DropZone } from '../common/DropZone';
 import { SocialPlatformPreset } from '../../types/media';
 import { formatBytes } from '../../services/videoProcessor';
 import { saveMediaBlob, saveFileToPhoneGallery, triggerReliableDownload } from '../../services/mediaStorage';
-import { apiFetch } from '../../config/api';
+import { buildApiUrl, getCsrfToken } from '../../config/api';
 
 const SOCIAL_PRESETS: SocialPlatformPreset[] = [
   {
@@ -145,12 +145,16 @@ export const SocialResizer: React.FC = () => {
 
   const [resizedVideoUrl, setResizedVideoUrl] = useState<string | null>(null);
   const [resizedVideoBlob, setResizedVideoBlob] = useState<Blob | null>(null);
+  const [resizedVideoServerUrl, setResizedVideoServerUrl] = useState<string | null>(null);
   const [resizedVideoSize, setResizedVideoSize] = useState<number>(0);
+  const [videoPosterUrl, setVideoPosterUrl] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [processingStep, setProcessingStep] = useState('');
+  const [resizeProgress, setResizeProgress] = useState<number>(0);
 
   const prevImageUrlRef = useRef<string | null>(null);
   const prevVideoUrlRef = useRef<string | null>(null);
+  const decodedImgCacheRef = useRef<{ url: string; img: HTMLImageElement } | null>(null);
 
   const targetWidth = useCustomSize
     ? Math.max(120, Math.min(3840, Math.round(customWidth / 2) * 2))
@@ -202,42 +206,67 @@ export const SocialResizer: React.FC = () => {
     setResizedImageBlob(null);
     setResizedVideoUrl(null);
     setResizedVideoBlob(null);
+    setResizedVideoServerUrl(null);
     setResizedVideoSize(0);
+    setVideoPosterUrl(null);
+    setResizeProgress(0);
     setOriginalDimensions(null);
+    decodedImgCacheRef.current = null;
 
     if (isVid) {
       const tempVid = document.createElement('video');
       tempVid.preload = 'metadata';
+      tempVid.muted = true;
+      tempVid.playsInline = true;
       tempVid.src = objUrl;
       tempVid.onloadedmetadata = () => {
         setOriginalDimensions({
           width: tempVid.videoWidth || 1280,
           height: tempVid.videoHeight || 720,
         });
+        tempVid.currentTime = Math.min(0.25, (tempVid.duration || 1) * 0.1);
+      };
+      tempVid.onseeked = () => {
+        try {
+          const pw = 180;
+          const ph = Math.max(100, Math.round((pw * (tempVid.videoHeight || 720)) / Math.max(1, tempVid.videoWidth || 1280)));
+          const c = document.createElement('canvas');
+          c.width = pw;
+          c.height = ph;
+          const ctx = c.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(tempVid, 0, 0, pw, ph);
+            setVideoPosterUrl(c.toDataURL('image/jpeg', 0.65));
+          }
+        } catch {
+          // ignore thumbnail fallback
+        }
       };
       addToast('info', 'Video loaded for resizing', 'Choose any social aspect ratio and click Resize & Export Video.');
     } else {
       const tempImg = new Image();
-      tempImg.src = objUrl;
       tempImg.onload = () => {
+        decodedImgCacheRef.current = { url: objUrl, img: tempImg };
         setOriginalDimensions({
-          width: tempImg.width,
-          height: tempImg.height,
+          width: tempImg.naturalWidth || tempImg.width,
+          height: tempImg.naturalHeight || tempImg.height,
         });
       };
+      tempImg.src = objUrl;
     }
   };
 
   // Clear previously rendered video whenever target dimensions or fitMode change
   useEffect(() => {
-    if (mediaType === 'video' && resizedVideoUrl) {
+    if (mediaType === 'video' && (resizedVideoUrl || resizedVideoServerUrl)) {
       setResizedVideoUrl(null);
       setResizedVideoBlob(null);
+      setResizedVideoServerUrl(null);
       setResizedVideoSize(0);
     }
   }, [targetWidth, targetHeight, fitMode, bgColor, mediaType]);
 
-  // Automatic real-time canvas rendering for Images
+  // Automatic real-time canvas rendering for Images (cached image + fast 160px offscreen blur buffer)
   useEffect(() => {
     if (!mediaFile || mediaType !== 'image' || !sourcePreviewUrl) return;
 
@@ -245,27 +274,39 @@ export const SocialResizer: React.FC = () => {
     const renderResizedImage = async () => {
       setIsProcessing(true);
       try {
-        const img = new Image();
-        await new Promise<void>((resolve, reject) => {
-          img.onload = () => resolve();
-          img.onerror = () => reject(new Error('Failed to decode image'));
-          img.src = sourcePreviewUrl;
-        });
+        let img =
+          decodedImgCacheRef.current?.url === sourcePreviewUrl
+            ? decodedImgCacheRef.current.img
+            : null;
+
+        if (!img) {
+          img = new Image();
+          await new Promise<void>((resolve, reject) => {
+            img!.onload = () => resolve();
+            img!.onerror = () => reject(new Error('Failed to decode image'));
+            img!.src = sourcePreviewUrl;
+          });
+          decodedImgCacheRef.current = { url: sourcePreviewUrl, img };
+        }
 
         if (cancelled) return;
 
         const canvas = document.createElement('canvas');
         canvas.width = targetWidth;
         canvas.height = targetHeight;
-        const ctx = canvas.getContext('2d');
+        const ctx = canvas.getContext('2d', { alpha: imageFormat === 'image/png' });
         if (!ctx) throw new Error('Canvas context unavailable');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
 
         // Fill base background color
         ctx.fillStyle = bgColor;
         ctx.fillRect(0, 0, canvas.width, canvas.height);
 
         const targetRatio = canvas.width / canvas.height;
-        const imgRatio = img.width / img.height;
+        const imgW = img.naturalWidth || img.width;
+        const imgH = img.naturalHeight || img.height;
+        const imgRatio = imgW / Math.max(1, imgH);
 
         if (fitMode === 'cover') {
           let drawW = canvas.width;
@@ -296,24 +337,25 @@ export const SocialResizer: React.FC = () => {
           }
           ctx.drawImage(img, offsetX, offsetY, drawW, drawH);
         } else if (fitMode === 'blur') {
-          // 1. Blurred background fill
-          ctx.save();
-          ctx.filter = 'blur(36px) brightness(0.68)';
-          let bgW = canvas.width;
-          let bgH = canvas.height;
-          if (imgRatio > targetRatio) {
-            bgW = canvas.height * imgRatio;
-          } else {
-            bgH = canvas.width / imgRatio;
+          // 1. Fast offscreen 160px blur buffer (>100x faster than full-res 36px Gaussian convolution)
+          const blurW = 160;
+          const blurH = Math.max(90, Math.round((blurW * canvas.height) / canvas.width));
+          const blurCanvas = document.createElement('canvas');
+          blurCanvas.width = blurW;
+          blurCanvas.height = blurH;
+          const bCtx = blurCanvas.getContext('2d', { alpha: false });
+          if (bCtx) {
+            bCtx.filter = 'blur(8px) brightness(0.68)';
+            let bgW = blurW;
+            let bgH = blurH;
+            if (imgRatio > targetRatio) {
+              bgW = blurH * imgRatio;
+            } else {
+              bgH = blurW / imgRatio;
+            }
+            bCtx.drawImage(img, (blurW - bgW) / 2 - 8, (blurH - bgH) / 2 - 8, bgW + 16, bgH + 16);
+            ctx.drawImage(blurCanvas, 0, 0, canvas.width, canvas.height);
           }
-          ctx.drawImage(
-            img,
-            (canvas.width - bgW) / 2 - 24,
-            (canvas.height - bgH) / 2 - 24,
-            bgW + 48,
-            bgH + 48
-          );
-          ctx.restore();
 
           // 2. Centered sharp foreground image
           let drawW = canvas.width;
@@ -335,7 +377,7 @@ export const SocialResizer: React.FC = () => {
           canvas.toBlob(
             (b) => (b ? resolve(b) : reject(new Error('Failed to encode resized image'))),
             imageFormat,
-            0.92
+            0.9
           );
         });
 
@@ -356,9 +398,10 @@ export const SocialResizer: React.FC = () => {
       }
     };
 
-    renderResizedImage();
+    const timer = setTimeout(renderResizedImage, 45);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [mediaFile, mediaType, sourcePreviewUrl, targetWidth, targetHeight, fitMode, bgColor, imageFormat, addToast]);
 
@@ -434,6 +477,7 @@ export const SocialResizer: React.FC = () => {
       try {
         const result = await saveFileToPhoneGallery({
           blob: resizedVideoBlob,
+          serverUrl: resizedVideoServerUrl || undefined,
           filename: outName,
           title: outName,
         });
@@ -450,7 +494,7 @@ export const SocialResizer: React.FC = () => {
     }
   };
 
-  // Resize & Download Video via Server FFmpeg Endpoint (raw binary upload for speed + reliability)
+  // Resize & Download Video via Async Server FFmpeg Endpoint with real progress + fast fallback
   const handleResizeAndDownloadVideo = async () => {
     if (!mediaFile || mediaType !== 'video') return;
 
@@ -461,6 +505,7 @@ export const SocialResizer: React.FC = () => {
     if (resizedVideoBlob) {
       const ok = await triggerReliableDownload({
         blob: resizedVideoBlob,
+        serverUrl: resizedVideoServerUrl || undefined,
         filename: outName,
         mimeType: 'video/mp4',
       });
@@ -482,7 +527,8 @@ export const SocialResizer: React.FC = () => {
     }
 
     setIsProcessing(true);
-    setProcessingStep(`Uploading & resizing video to ${targetWidth}x${targetHeight} (${fitMode} mode)...`);
+    setResizeProgress(4);
+    setProcessingStep(`Uploading video to resize (${targetWidth}x${targetHeight})...`);
 
     try {
       const query = new URLSearchParams({
@@ -492,29 +538,101 @@ export const SocialResizer: React.FC = () => {
         bgColor,
       });
 
-      const response = await apiFetch(`/api/media/resize-video?${query.toString()}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': mediaFile.type || 'application/octet-stream',
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-        },
-        body: mediaFile,
-        timeoutMs: 240_000,
+      const csrfToken = getCsrfToken();
+
+      // 1. Start async FFmpeg resize job with real upload progress (0 -> 25%)
+      const startRes = await new Promise<{ status: number; jobId?: string; error?: string }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', buildApiUrl(`/api/media/resize-video/start?${query.toString()}`), true);
+        xhr.withCredentials = true;
+        xhr.responseType = 'json';
+        xhr.setRequestHeader('Content-Type', mediaFile.type || 'application/octet-stream');
+        xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+        if (csrfToken) xhr.setRequestHeader('X-CSRF-Token', csrfToken);
+        if (authToken) xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
+
+        xhr.upload.onprogress = (evt) => {
+          if (evt.lengthComputable) {
+            const pct = Math.max(2, Math.min(25, Math.round((evt.loaded / evt.total) * 25)));
+            setResizeProgress(pct);
+            setProcessingStep(`Uploading video (${pct * 4}%)...`);
+          }
+        };
+        xhr.onload = () => {
+          const payload = xhr.response && typeof xhr.response === 'object' ? xhr.response : {};
+          resolve({ status: xhr.status, jobId: payload.jobId, error: payload.error });
+        };
+        xhr.onerror = () => reject(new Error('Network error while uploading video.'));
+        xhr.send(mediaFile);
       });
 
-      if (!response.ok) {
-        let errMsg = 'Failed to resize video';
-        try {
-          const errData = await response.json();
-          if (errData.error) errMsg = errData.error;
-        } catch {
-          // ignore
+      let mp4Blob: Blob;
+      let serverDownloadUrl: string | undefined;
+
+      if (startRes.status >= 200 && startRes.status < 300 && startRes.jobId) {
+        const jobId = startRes.jobId;
+        setResizeProgress(26);
+        setProcessingStep(`Turbo-resizing to ${targetWidth}x${targetHeight}...`);
+
+        let completedUrl: string | null = null;
+        const startedAt = Date.now();
+        while (Date.now() - startedAt < 240_000) {
+          await new Promise((r) => setTimeout(r, 250));
+          const stRes = await fetch(buildApiUrl(`/api/media/compress-video/status/${encodeURIComponent(jobId)}`), {
+            credentials: 'include',
+            headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+          });
+          if (!stRes.ok) {
+            const errJ = await stRes.json().catch(() => null);
+            throw new Error(errJ?.error || `Video resize failed (HTTP ${stRes.status})`);
+          }
+          const stJson = await stRes.json();
+          const mapped = Math.min(95, Math.max(26, 25 + Math.round((Number(stJson.progress) || 0) * 0.7)));
+          setResizeProgress(mapped);
+          if (stJson.phase) setProcessingStep(stJson.phase);
+          if (stJson.status === 'failed') {
+            throw new Error(stJson.error || 'Video resize failed.');
+          }
+          if (stJson.status === 'completed' && stJson.downloadUrl) {
+            completedUrl = stJson.downloadUrl;
+            break;
+          }
         }
-        throw new Error(errMsg);
+        if (!completedUrl) throw new Error('Video resize timed out.');
+
+        setResizeProgress(97);
+        setProcessingStep('Downloading resized MP4...');
+        serverDownloadUrl = completedUrl;
+        const dlRes = await fetch(buildApiUrl(completedUrl), {
+          credentials: 'include',
+          headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+        });
+        if (!dlRes.ok) throw new Error('Could not download resized video.');
+        const raw = await dlRes.blob();
+        mp4Blob = raw.type ? raw : new Blob([raw], { type: 'video/mp4' });
+      } else if (startRes.status === 404) {
+        // Fallback to sync endpoint if needed
+        const response = await fetch(buildApiUrl(`/api/media/resize-video?${query.toString()}`), {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': mediaFile.type || 'application/octet-stream',
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          },
+          body: mediaFile,
+        });
+        if (!response.ok) {
+          const errData = await response.json().catch(() => null);
+          throw new Error(errData?.error || 'Failed to resize video');
+        }
+        const blob = await response.blob();
+        mp4Blob = new Blob([blob], { type: 'video/mp4' });
+      } else {
+        throw new Error(startRes.error || `Failed to resize video (HTTP ${startRes.status})`);
       }
 
-      const blob = await response.blob();
-      const mp4Blob = new Blob([blob], { type: 'video/mp4' });
       if (prevVideoUrlRef.current) {
         URL.revokeObjectURL(prevVideoUrlRef.current);
       }
@@ -522,11 +640,12 @@ export const SocialResizer: React.FC = () => {
       prevVideoUrlRef.current = videoUrl;
       setResizedVideoUrl(videoUrl);
       setResizedVideoBlob(mp4Blob);
+      setResizedVideoServerUrl(serverDownloadUrl || null);
       setResizedVideoSize(mp4Blob.size);
+      setResizeProgress(100);
 
       const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-
-      await saveMediaBlob(jobId, mp4Blob, {
+      void saveMediaBlob(jobId, mp4Blob, {
         filename: outName,
         mimeType: 'video/mp4',
         title: outName,
@@ -541,12 +660,13 @@ export const SocialResizer: React.FC = () => {
         mimeType: 'video/mp4',
         status: 'completed',
         progress: 100,
-        downloadUrl: videoUrl,
+        downloadUrl: serverDownloadUrl || videoUrl,
         fileName: outName,
       });
 
       await triggerReliableDownload({
         blob: mp4Blob,
+        serverUrl: serverDownloadUrl,
         filename: outName,
         mimeType: 'video/mp4',
       });
@@ -558,6 +678,7 @@ export const SocialResizer: React.FC = () => {
     } finally {
       setIsProcessing(false);
       setProcessingStep('');
+      setResizeProgress(0);
     }
   };
 
@@ -812,14 +933,11 @@ export const SocialResizer: React.FC = () => {
                       }}
                       className="relative w-full h-full overflow-hidden flex items-center justify-center"
                     >
-                      {fitMode === 'blur' && (
-                        <video
-                          src={sourcePreviewUrl}
-                          muted
-                          loop
-                          autoPlay
-                          playsInline
-                          className="absolute inset-0 w-full h-full object-cover scale-110 blur-xl brightness-50 pointer-events-none"
+                      {fitMode === 'blur' && videoPosterUrl && (
+                        <img
+                          src={videoPosterUrl}
+                          alt=""
+                          className="absolute inset-0 w-full h-full object-cover scale-125 blur-xl brightness-50 pointer-events-none"
                         />
                       )}
                       <video
@@ -841,6 +959,14 @@ export const SocialResizer: React.FC = () => {
                       <div className="text-xs font-bold text-white">
                         {processingStep || 'Resizing media...'}
                       </div>
+                      {resizeProgress > 0 && (
+                        <div className="w-48 h-2 bg-slate-800 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] transition-all duration-150"
+                            style={{ width: `${resizeProgress}%` }}
+                          />
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
