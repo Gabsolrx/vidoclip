@@ -19,6 +19,8 @@ export const ImageEditor: React.FC = () => {
   const [processedResult, setProcessedResult] = useState<ProcessedImageResult | null>(null);
   const [isComparingOriginal, setIsComparingOriginal] = useState(false);
   const decodedImgRef = useRef<{ url: string; img: HTMLImageElement } | null>(null);
+  const previewUrlRef = useRef<string | null>(null);
+  const lastSavedPreviewRef = useRef<string | null>(null);
 
   // Settings
   const initialSettings: ImageEditorSettings = {
@@ -47,7 +49,10 @@ export const ImageEditor: React.FC = () => {
     },
     borderWidth: 0,
     borderColor: '#7c3aed',
-    exportFormat: preferences.defaultImageFormat || 'image/webp',
+    exportFormat:
+      preferences.defaultImageFormat === 'image/jpeg' || preferences.defaultImageFormat === 'image/png'
+        ? preferences.defaultImageFormat
+        : 'image/png',
     quality: 0.92,
   };
 
@@ -136,7 +141,14 @@ export const ImageEditor: React.FC = () => {
         }
         const result = await processImage(originalUrl, settings, imageFile?.name || 'photo.jpg', cached);
         if (isMounted) {
+          const prevUrl = previewUrlRef.current;
+          if (prevUrl && prevUrl !== result.dataUrl && prevUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(prevUrl);
+          }
+          previewUrlRef.current = result.dataUrl;
           setProcessedResult(result);
+        } else if (result.dataUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(result.dataUrl);
         }
       } catch (e) {
         console.warn('Canvas render error', e);
@@ -150,69 +162,106 @@ export const ImageEditor: React.FC = () => {
     };
   }, [originalUrl, settings, imageFile]);
 
-  const handleDownload = async () => {
-    if (!processedResult) return;
+  useEffect(() => {
+    return () => {
+      if (previewUrlRef.current && previewUrlRef.current.startsWith('blob:')) {
+        URL.revokeObjectURL(previewUrlRef.current);
+      }
+    };
+  }, []);
 
-    const blob = dataUrlToBlobSync(processedResult.dataUrl, settings.exportFormat || 'image/webp');
-    const ok = await triggerReliableDownload({
-      blob,
-      dataUrl: processedResult.dataUrl,
-      filename: processedResult.filename,
-      mimeType: blob.type || settings.exportFormat,
-    });
-
+  const persistEditedToProjects = (result: ProcessedImageResult, blob: Blob) => {
+    if (lastSavedPreviewRef.current === result.dataUrl) return;
+    lastSavedPreviewRef.current = result.dataUrl;
     const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const mimeType = blob.type || settings.exportFormat || 'image/png';
     void saveMediaBlob(jobId, blob, {
-      filename: processedResult.filename,
-      mimeType: blob.type || settings.exportFormat,
-      title: processedResult.filename,
+      filename: result.filename,
+      mimeType,
+      title: result.filename,
     }).catch(() => {});
 
     addJob({
       id: jobId,
-      name: processedResult.filename,
+      name: result.filename,
       type: 'image_edit',
-      originalSize: imageFile?.size || 0,
-      compressedSize: processedResult.size,
-      mimeType: settings.exportFormat,
-      downloadUrl: processedResult.dataUrl,
+      originalSize: imageFile?.size || blob.size,
+      compressedSize: result.size,
+      mimeType,
       status: 'completed',
     });
+  };
 
-    if (ok) {
-      addToast('success', 'Image Saved!', `Saved as ${processedResult.filename} (${formatBytes(processedResult.size)})`);
-    } else {
-      addToast('error', 'Download Failed', 'Unable to save the edited image.');
+  const handleDownload = async () => {
+    if (!processedResult) {
+      addToast('warning', 'Photo still rendering', 'Please wait a moment and try again.');
+      return;
+    }
+
+    try {
+      const blob = processedResult.blob;
+      if (!blob || blob.size === 0) {
+        throw new Error('Edited image buffer is empty.');
+      }
+
+      persistEditedToProjects(processedResult, blob);
+
+      const ok = await triggerReliableDownload({
+        blob,
+        filename: processedResult.filename,
+        mimeType: blob.type || settings.exportFormat || 'image/png',
+      });
+
+      if (ok) {
+        addToast('success', 'Photo Downloaded!', `Saved as ${processedResult.filename} (${formatBytes(processedResult.size)})`);
+      } else {
+        addToast('error', 'Download Failed', 'Unable to save the edited photo.');
+      }
+    } catch (err: unknown) {
+      addToast('error', 'Download Failed', err instanceof Error ? err.message : 'Unable to save the edited photo.');
     }
   };
 
   const handleSaveToGallery = async () => {
-    if (!processedResult) return;
+    if (!processedResult) {
+      addToast('warning', 'Photo still rendering', 'Please wait a moment and try again.');
+      return;
+    }
     try {
-      const blob = dataUrlToBlobSync(processedResult.dataUrl, settings.exportFormat || 'image/webp');
+      const blob = processedResult.blob;
+      if (!blob || blob.size === 0) {
+        throw new Error('Edited image buffer is empty.');
+      }
+
+      persistEditedToProjects(processedResult, blob);
+
       const res = await saveFileToPhoneGallery({
         blob,
-        dataUrl: processedResult.dataUrl,
         filename: processedResult.filename,
         title: processedResult.filename,
       });
       addToast(
         'success',
-        res === 'shared' ? 'Ready for Phone Gallery' : 'Saved to Downloads / Gallery',
-        res === 'shared' ? 'Tap "Save Image" in the share menu.' : 'Saved directly to Downloads.'
+        res === 'shared' ? 'Ready for Phone Gallery' : 'Saved to Downloads & Gallery',
+        res === 'shared' ? 'Tap "Save Image" in the share menu.' : 'Saved directly to Downloads and My Projects.'
       );
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') return;
       addToast(
         'error',
         'Could Not Save to Gallery',
-        err instanceof Error ? err.message : 'Unable to save image to gallery.'
+        err instanceof Error ? err.message : 'Unable to save photo to gallery.'
       );
     }
   };
 
   const handleReset = () => {
     if (originalUrl) URL.revokeObjectURL(originalUrl);
+    if (previewUrlRef.current && previewUrlRef.current.startsWith('blob:')) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+    lastSavedPreviewRef.current = null;
     setImageFile(null);
     setOriginalUrl(null);
     setProcessedResult(null);
@@ -224,10 +273,10 @@ export const ImageEditor: React.FC = () => {
       {/* Page Title */}
       <div className="text-center space-y-3 max-w-3xl mx-auto">
         <div className="inline-block px-3 py-1 rounded-full bg-[#8B5CF6]/15 border border-[#8B5CF6]/30 text-[#22D3EE] text-xs font-bold tracking-wide">
-          Professional Image Studio
+          Professional Photo Editor
         </div>
         <h1 className="text-3xl sm:text-4xl md:text-5xl font-black text-[#F8FAFC] tracking-tight">
-          Photo & Image Studio Pro
+          Photo Editor
         </h1>
         <p className="text-[#A6B2C8] text-base sm:text-lg leading-relaxed">
           Enhance, crop, rotate, apply visual filters, and brand your photos with captions and watermarks.
@@ -335,15 +384,17 @@ export const ImageEditor: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   onClick={handleSaveToGallery}
-                  className="px-4 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs transition-all cursor-pointer"
+                  disabled={!processedResult}
+                  className="px-4 py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold rounded-xl text-xs transition-all cursor-pointer"
                 >
                   Save to Gallery
                 </button>
                 <button
                   onClick={handleDownload}
-                  className="px-6 py-3 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white font-bold rounded-xl shadow-lg shadow-[#8B5CF6]/20 text-xs transition-all cursor-pointer"
+                  disabled={!processedResult}
+                  className="px-6 py-3 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 disabled:opacity-50 text-white font-bold rounded-xl shadow-lg shadow-[#8B5CF6]/20 text-xs transition-all cursor-pointer"
                 >
-                  Download Image
+                  Download Photo
                 </button>
               </div>
             </div>
@@ -761,9 +812,10 @@ export const ImageEditor: React.FC = () => {
               {/* Bottom Download Button */}
               <button
                 onClick={handleDownload}
-                className="w-full py-4 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white font-extrabold rounded-2xl shadow-lg shadow-[#8B5CF6]/20 transition-all text-sm cursor-pointer transform active:scale-98"
+                disabled={!processedResult}
+                className="w-full py-4 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 disabled:opacity-50 text-white font-extrabold rounded-2xl shadow-lg shadow-[#8B5CF6]/20 transition-all text-sm cursor-pointer transform active:scale-98"
               >
-                Save & Download Image
+                Save & Download Photo
               </button>
 
             </div>

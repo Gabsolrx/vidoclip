@@ -249,7 +249,7 @@ export const HomePage: React.FC = () => {
                 onClick={() => handleLaunchTool('image-editor')}
                 className="px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-[#121A2D] hover:bg-[#1a2540] text-slate-200 hover:text-white border border-slate-700/80 hover:border-slate-500 transition transform active:scale-95 shadow-md"
               >
-                Image Editor
+                Photo Editor
               </button>
               <button
                 onClick={() => handleLaunchTool('converter')}

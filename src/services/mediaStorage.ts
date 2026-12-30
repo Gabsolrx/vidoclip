@@ -160,6 +160,9 @@ export function inferMimeTypeFromFilename(filename: string, fallback?: string): 
 }
 
 export function dataUrlToBlobSync(dataUrlOrBase64: string, fallbackMime = 'image/png'): Blob {
+  if (!dataUrlOrBase64 || dataUrlOrBase64.startsWith('blob:') || /^https?:\/\//i.test(dataUrlOrBase64)) {
+    throw new Error('Expected base64 data URI, received URL.');
+  }
   const isDataUri = dataUrlOrBase64.startsWith('data:');
   let mime = fallbackMime;
   let b64 = dataUrlOrBase64;
@@ -348,6 +351,30 @@ export async function downloadMediaJob(job: {
   return false;
 }
 
+async function convertWebpBlobToPng(blob: Blob): Promise<Blob | null> {
+  if (typeof document === 'undefined') return null;
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image decode failed'));
+      el.src = url;
+    });
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth || img.width || 1;
+    canvas.height = img.naturalHeight || img.height || 1;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0);
+    return await new Promise<Blob | null>((resolve) => canvas.toBlob((out) => resolve(out), 'image/png'));
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 export async function saveFileToPhoneGallery(options: {
   blob?: Blob | null;
   dataUrl?: string | null;
@@ -355,7 +382,7 @@ export async function saveFileToPhoneGallery(options: {
   filename: string;
   title?: string;
 }): Promise<'shared' | 'downloaded'> {
-  const filename = options.filename || 'vidoclip_media';
+  let filename = options.filename || 'vidoclip_media';
 
   // Materialize blob synchronously so navigator.share keeps transient user-gesture activation
   let localBlob = options.blob || null;
@@ -367,14 +394,24 @@ export async function saveFileToPhoneGallery(options: {
     }
   }
 
-  const safeType = inferMimeTypeFromFilename(filename, localBlob?.type);
+  let safeType = inferMimeTypeFromFilename(filename, localBlob?.type);
 
   if (localBlob && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
     try {
-      const file = new File([localBlob], filename, { type: safeType });
-      if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+      let shareFile = new File([localBlob], filename, { type: safeType });
+      if (safeType === 'image/webp' && navigator.canShare && !navigator.canShare({ files: [shareFile] })) {
+        const pngBlob = await convertWebpBlobToPng(localBlob);
+        if (pngBlob) {
+          localBlob = pngBlob;
+          safeType = 'image/png';
+          filename = filename.replace(/\.webp$/i, '.png');
+          if (!filename.toLowerCase().endsWith('.png')) filename = `${filename}.png`;
+          shareFile = new File([localBlob], filename, { type: 'image/png' });
+        }
+      }
+      if (!navigator.canShare || navigator.canShare({ files: [shareFile] })) {
         await navigator.share({
-          files: [file],
+          files: [shareFile],
           title: options.title || filename,
         });
         return 'shared';
@@ -401,7 +438,7 @@ export async function saveFileToPhoneGallery(options: {
 
   const ok = await triggerReliableDownload({
     blob: localBlob,
-    dataUrl: options.dataUrl,
+    dataUrl: options.dataUrl?.startsWith('data:') ? options.dataUrl : undefined,
     serverUrl: options.serverUrl,
     filename,
     mimeType: safeType,
