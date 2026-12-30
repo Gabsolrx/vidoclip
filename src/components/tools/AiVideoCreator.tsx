@@ -23,7 +23,46 @@ interface GeneratedVideoClip {
   thumbnailUrl: string;
   sizeBytes: number;
   createdAt: number;
+  hasVoiceAudio?: boolean;
+  voiceLabel?: string;
+  dialogueText?: string;
 }
+
+type CharacterVoiceId = 'Kore' | 'Zephyr' | 'Puck' | 'Charon' | 'Fenrir';
+
+const CHARACTER_VOICES: { id: CharacterVoiceId; label: string; gender: string; tone: string }[] = [
+  { id: 'Kore', label: 'Kore — Warm Female', gender: 'Female', tone: 'Clear, natural presenter' },
+  { id: 'Zephyr', label: 'Zephyr — Bright Female', gender: 'Female', tone: 'Friendly, upbeat voice' },
+  { id: 'Puck', label: 'Puck — Energetic Male', gender: 'Male', tone: 'Youthful, expressive creator' },
+  { id: 'Charon', label: 'Charon — Deep Male', gender: 'Male', tone: 'Rich, cinematic authority' },
+  { id: 'Fenrir', label: 'Fenrir — Bold Narrator', gender: 'Male', tone: 'Strong storytelling voice' },
+];
+
+const VOICE_STYLES = [
+  'Natural, expressive character speaking clearly',
+  'Warm, friendly social media presenter',
+  'Dramatic cinematic film monologue',
+  'Cheerful, upbeat energetic host',
+  'Calm, thoughtful storyteller',
+  'Clear, authoritative news anchor',
+];
+
+const VOICE_LANGUAGES = [
+  { code: 'en-US', label: 'English (US)' },
+  { code: 'en-GB', label: 'English (UK)' },
+  { code: 'es-ES', label: 'Spanish' },
+  { code: 'fr-FR', label: 'French' },
+  { code: 'de-DE', label: 'German' },
+  { code: 'pt-BR', label: 'Portuguese (BR)' },
+  { code: 'hi-IN', label: 'Hindi' },
+  { code: 'ja-JP', label: 'Japanese' },
+];
+
+const SAMPLE_DIALOGUES = [
+  'Hello everyone! Welcome back to my channel. Today I have something amazing to show you.',
+  '<breath> Imagine bringing any character to life with a single photo and a real speaking voice!',
+  'Hey there! <laugh> Did you expect me to start talking right inside this video?',
+];
 
 const VIDEO_MODELS = [
   {
@@ -86,21 +125,46 @@ const SAMPLE_VIDEO_PROMPTS = [
   'Astronaut turning their head toward glowing northern lights across a crystal desert',
 ];
 
-function captureVideoFrameThumbnail(videoUrl: string): Promise<string> {
+function probeVideoMetadata(
+  videoUrl: string,
+  captureThumb: boolean
+): Promise<{ thumbnailUrl: string; durationSec: number | null }> {
   return new Promise((resolve) => {
     const video = document.createElement('video');
     video.muted = true;
     video.playsInline = true;
     video.crossOrigin = 'anonymous';
     video.src = videoUrl;
-    const timeout = window.setTimeout(() => resolve(''), 4000);
+    let detectedDuration: number | null = null;
+    const timeout = window.setTimeout(
+      () => resolve({ thumbnailUrl: '', durationSec: detectedDuration }),
+      4000
+    );
+
+    video.onloadedmetadata = () => {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        detectedDuration = Math.max(1, Math.round(video.duration));
+      }
+      if (!captureThumb) {
+        window.clearTimeout(timeout);
+        resolve({ thumbnailUrl: '', durationSec: detectedDuration });
+      }
+    };
 
     video.onloadeddata = () => {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        detectedDuration = Math.max(1, Math.round(video.duration));
+      }
+      if (!captureThumb) {
+        window.clearTimeout(timeout);
+        resolve({ thumbnailUrl: '', durationSec: detectedDuration });
+        return;
+      }
       try {
         video.currentTime = Math.min(0.4, (video.duration || 1) * 0.15);
       } catch {
         window.clearTimeout(timeout);
-        resolve('');
+        resolve({ thumbnailUrl: '', durationSec: detectedDuration });
       }
     };
     video.onseeked = () => {
@@ -112,17 +176,17 @@ function captureVideoFrameThumbnail(videoUrl: string): Promise<string> {
         const ctx = c.getContext('2d');
         if (ctx) {
           ctx.drawImage(video, 0, 0, c.width, c.height);
-          resolve(c.toDataURL('image/jpeg', 0.82));
+          resolve({ thumbnailUrl: c.toDataURL('image/jpeg', 0.82), durationSec: detectedDuration });
           return;
         }
       } catch {
         // ignore
       }
-      resolve('');
+      resolve({ thumbnailUrl: '', durationSec: detectedDuration });
     };
     video.onerror = () => {
       window.clearTimeout(timeout);
-      resolve('');
+      resolve({ thumbnailUrl: '', durationSec: detectedDuration });
     };
   });
 }
@@ -145,6 +209,24 @@ export const AiVideoCreator: React.FC = () => {
   const [duration, setDuration] = useState(5);
   const [motion, setMotion] = useState<'zoom-in' | 'zoom-out' | 'pan-right' | 'pan-left' | 'tilt-up' | 'orbit'>('zoom-in');
 
+  // Character Voice & Speaking Video controls
+  const [enableVoice, setEnableVoice] = useState<boolean>(true);
+  const [voiceSource, setVoiceSource] = useState<'ai-tts' | 'upload-record'>('ai-tts');
+  const [dialogueText, setDialogueText] = useState<string>('');
+  const [selectedVoice, setSelectedVoice] = useState<CharacterVoiceId>('Kore');
+  const [voiceStyle, setVoiceStyle] = useState<string>(VOICE_STYLES[0]);
+  const [voiceLanguage, setVoiceLanguage] = useState<string>('en-US');
+  const [showCaptions, setShowCaptions] = useState<boolean>(true);
+  const [autoMatchAudioDuration, setAutoMatchAudioDuration] = useState<boolean>(true);
+  const [isPreviewingVoice, setIsPreviewingVoice] = useState<boolean>(false);
+  const [voicePreviewUrl, setVoicePreviewUrl] = useState<string | null>(null);
+  const [voicePreviewDuration, setVoicePreviewDuration] = useState<number | null>(null);
+  const [customAudioDataUrl, setCustomAudioDataUrl] = useState<string | null>(null);
+  const [customAudioMimeType, setCustomAudioMimeType] = useState<string>('audio/webm');
+  const [customAudioName, setCustomAudioName] = useState<string>('');
+  const [isRecordingMic, setIsRecordingMic] = useState<boolean>(false);
+  const [recordingSeconds, setRecordingSeconds] = useState<number>(0);
+
   const [isGenerating, setIsGenerating] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [generationStep, setGenerationStep] = useState('');
@@ -157,6 +239,9 @@ export const AiVideoCreator: React.FC = () => {
     Array<{ id: string; label: string; license: string; paidProviderRequired: boolean; desc: string }>
   >([]);
   const mountedRef = useRef(true);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordingStreamRef = useRef<MediaStream | null>(null);
+  const recordingTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -206,6 +291,17 @@ export const AiVideoCreator: React.FC = () => {
 
     return () => {
       mountedRef.current = false;
+      if (recordingTimerRef.current) window.clearInterval(recordingTimerRef.current);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (recordingStreamRef.current) {
+        recordingStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
     };
   }, [addToast]);
 
@@ -229,6 +325,138 @@ export const AiVideoCreator: React.FC = () => {
     reader.readAsDataURL(file);
   };
 
+  const handlePreviewVoice = async () => {
+    const clean = dialogueText.trim();
+    if (!clean) {
+      addToast('warning', 'Enter what the character should say first');
+      return;
+    }
+    setIsPreviewingVoice(true);
+    try {
+      const res = await apiFetch('/api/ai/video-voice-preview', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({
+          dialogueText: clean,
+          voice: selectedVoice,
+          voiceStyle,
+          voiceLanguage,
+        }),
+      });
+      const payload = await res.json();
+      if (!res.ok || !payload?.dataUrl) {
+        throw new Error(payload?.error || 'Could not generate voice preview.');
+      }
+      setVoicePreviewUrl(payload.dataUrl);
+      setVoicePreviewDuration(Number(payload.durationSec) || null);
+      addToast('success', `Voice ready (${selectedVoice})`, `Speech duration: ${payload.durationSec || '?'}s`);
+    } catch (err: unknown) {
+      addToast('error', 'Voice Preview Failed', err instanceof Error ? err.message : 'Unable to generate speech.');
+    } finally {
+      setIsPreviewingVoice(false);
+    }
+  };
+
+  const handleCustomAudioUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith('audio/')) {
+      addToast('error', 'Please upload a valid audio file (MP3, WAV, M4A, WebM)');
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      addToast('error', 'Audio file must be under 20MB');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setCustomAudioDataUrl(reader.result);
+        setCustomAudioMimeType(file.type || 'audio/mpeg');
+        setCustomAudioName(file.name);
+        setVoiceSource('upload-record');
+        setEnableVoice(true);
+        addToast('success', 'Character audio loaded', file.name);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleToggleMicRecording = async () => {
+    if (isRecordingMic) {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+      if (recordingTimerRef.current) {
+        window.clearInterval(recordingTimerRef.current);
+        recordingTimerRef.current = null;
+      }
+      setIsRecordingMic(false);
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      addToast('error', 'Microphone recording not supported', 'Please upload an audio file or type dialogue text.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recordingStreamRef.current = stream;
+      const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/mp4')
+        ? 'audio/mp4'
+        : 'audio/webm';
+      const recorder = new MediaRecorder(stream, { mimeType: preferredMime });
+      mediaRecorderRef.current = recorder;
+      const chunks: Blob[] = [];
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        recordingStreamRef.current = null;
+        const blob = new Blob(chunks, { type: preferredMime });
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string') {
+            setCustomAudioDataUrl(reader.result);
+            setCustomAudioMimeType(preferredMime);
+            setCustomAudioName(`Recorded_Voice_${new Date().toLocaleTimeString()}.webm`);
+            addToast('success', 'Voice recording saved', 'Ready to animate character with your voice!');
+          }
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      setRecordingSeconds(0);
+      setIsRecordingMic(true);
+      recorder.start(150);
+      recordingTimerRef.current = window.setInterval(() => {
+        setRecordingSeconds((s) => {
+          if (s >= 24) {
+            if (recorder.state !== 'inactive') recorder.stop();
+            if (recordingTimerRef.current) {
+              window.clearInterval(recordingTimerRef.current);
+              recordingTimerRef.current = null;
+            }
+            setIsRecordingMic(false);
+            return 25;
+          }
+          return s + 1;
+        });
+      }, 1000);
+    } catch {
+      addToast('error', 'Microphone permission denied', 'Allow microphone access or upload an audio file instead.');
+    }
+  };
+
   const appendMovementHint = (hint: string) => {
     setPrompt((prev) => {
       const base = prev.trim();
@@ -250,11 +478,20 @@ export const AiVideoCreator: React.FC = () => {
       return;
     }
 
+    const cleanDialogue = enableVoice ? dialogueText.trim() : '';
+    const hasCustomVoice = enableVoice && voiceSource === 'upload-record' && Boolean(customAudioDataUrl);
+    const hasTtsVoice = enableVoice && voiceSource === 'ai-tts' && Boolean(cleanDialogue);
+    const hasVoiceTrack = hasCustomVoice || hasTtsVoice;
+
     setCurrentVideo(null);
     setErrorBanner(null);
     setIsGenerating(true);
     setProgress(10);
-    setGenerationStep(`Queuing job with ${selectedModel}...`);
+    setGenerationStep(
+      hasVoiceTrack
+        ? `Synthesizing character speech (${hasCustomVoice ? 'Custom Voice' : selectedVoice}) & queuing video...`
+        : `Queuing job with ${selectedModel}...`
+    );
 
     try {
       if (selectedModel.startsWith('pollinations:')) {
@@ -290,7 +527,8 @@ export const AiVideoCreator: React.FC = () => {
         const videoBlob = await dlRes.blob();
         const mp4Blob = new Blob([videoBlob], { type: 'video/mp4' });
         const videoObjectUrl = URL.createObjectURL(mp4Blob);
-        const thumbUrl = await captureVideoFrameThumbnail(videoObjectUrl);
+        const meta = await probeVideoMetadata(videoObjectUrl, true);
+        const thumbUrl = meta.thumbnailUrl;
         const clipTitle = targetPrompt || 'Pollinations AI Video';
         const jobId = polPayload.jobId || `pol-vid-${Date.now()}`;
         const filename = `AI_Video_${clipTitle.slice(0, 22).replace(/[^a-zA-Z0-9]+/g, '_')}.mp4`;
@@ -305,7 +543,7 @@ export const AiVideoCreator: React.FC = () => {
           style: selectedStyle,
           aspectRatio,
           resolution,
-          duration: polPayload.duration || duration,
+          duration: polPayload.duration || meta.durationSec || duration,
           motion,
           videoUrl: videoObjectUrl,
           videoBlob: mp4Blob,
@@ -358,6 +596,25 @@ export const AiVideoCreator: React.FC = () => {
           enhancedPrompt: enhancedPromptUsed,
           userId: user?.email || 'anonymous',
           async: true,
+          ...(hasTtsVoice
+            ? {
+                dialogueText: cleanDialogue,
+                voice: selectedVoice,
+                voiceStyle,
+                voiceLanguage,
+                showCaptions,
+                autoMatchAudioDuration,
+              }
+            : {}),
+          ...(hasCustomVoice && customAudioDataUrl
+            ? {
+                customAudioBase64: customAudioDataUrl,
+                customAudioMimeType,
+                dialogueText: cleanDialogue || undefined,
+                showCaptions: Boolean(cleanDialogue && showCaptions),
+                autoMatchAudioDuration,
+              }
+            : {}),
         }),
       });
 
@@ -413,10 +670,10 @@ export const AiVideoCreator: React.FC = () => {
       const videoBlob = await dlRes.blob();
       const mp4Blob = new Blob([videoBlob], { type: 'video/mp4' });
       const videoObjectUrl = URL.createObjectURL(mp4Blob);
-      const thumbUrl =
-        creationMode === 'image-to-video' && uploadedImageDataUrl
-          ? uploadedImageDataUrl
-          : await captureVideoFrameThumbnail(videoObjectUrl);
+      const useUploadedThumb = creationMode === 'image-to-video' && Boolean(uploadedImageDataUrl);
+      const probed = await probeVideoMetadata(videoObjectUrl, !useUploadedThumb);
+      const thumbUrl = useUploadedThumb && uploadedImageDataUrl ? uploadedImageDataUrl : probed.thumbnailUrl;
+      const actualDurationSec = probed.durationSec ?? duration;
 
       setProgress(100);
       setGenerationStep('Complete');
@@ -439,7 +696,7 @@ export const AiVideoCreator: React.FC = () => {
         style: selectedStyle,
         aspectRatio,
         resolution,
-        duration,
+        duration: actualDurationSec,
         motion,
         videoUrl: videoObjectUrl,
         videoBlob: mp4Blob,
@@ -448,6 +705,9 @@ export const AiVideoCreator: React.FC = () => {
         thumbnailUrl: thumbUrl,
         sizeBytes: mp4Blob.size,
         createdAt: Date.now(),
+        hasVoiceAudio: hasVoiceTrack,
+        voiceLabel: hasCustomVoice ? 'Custom Voice' : hasTtsVoice ? selectedVoice : undefined,
+        dialogueText: cleanDialogue || undefined,
       };
 
       void saveMediaBlob(queuedId, mp4Blob, {
@@ -474,7 +734,11 @@ export const AiVideoCreator: React.FC = () => {
         thumbnail: thumbUrl,
       });
 
-      addToast('success', 'MP4 Video Created!', `Rendered via ${newClip.model} and saved to My Projects.`);
+      addToast(
+        'success',
+        hasVoiceTrack ? 'Speaking MP4 Video Created!' : 'MP4 Video Created!',
+        `Rendered via ${newClip.model}${hasVoiceTrack ? ` with ${newClip.voiceLabel} voice` : ''} and saved to My Projects.`
+      );
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unable to generate video right now.';
       setErrorBanner(message);
@@ -711,6 +975,274 @@ export const AiVideoCreator: React.FC = () => {
                 </div>
               </div>
 
+              {/* Character Voice & Speaking Animation Panel */}
+              <div className="space-y-3 pt-3 border-t border-slate-800/80">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-bold uppercase tracking-wider text-cyan-300 block">
+                      Character Voice & Dialogue
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      Make the character in the video speak out loud
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setEnableVoice(!enableVoice)}
+                    className={`px-3 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                      enableVoice
+                        ? 'bg-cyan-500/20 border-cyan-400 text-cyan-300'
+                        : 'bg-[#0E1425] border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    {enableVoice ? 'Voice On' : 'Silent Video'}
+                  </button>
+                </div>
+
+                {enableVoice && (
+                  <div className="space-y-3 p-3.5 rounded-2xl bg-[#0E1425] border border-cyan-500/25">
+                    {/* Voice Source Switcher */}
+                    <div className="grid grid-cols-2 gap-1.5 bg-[#080B16] p-1 rounded-xl border border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => setVoiceSource('ai-tts')}
+                        className={`py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                          voiceSource === 'ai-tts'
+                            ? 'bg-gradient-to-r from-violet-600 to-cyan-500 text-white'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        AI Character Voice
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setVoiceSource('upload-record')}
+                        className={`py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                          voiceSource === 'upload-record'
+                            ? 'bg-gradient-to-r from-violet-600 to-cyan-500 text-white'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        Record / Upload Voice
+                      </button>
+                    </div>
+
+                    {voiceSource === 'ai-tts' ? (
+                      <>
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <label className="text-[11px] font-bold text-slate-200">
+                              What should the character say?
+                            </label>
+                            {dialogueText && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDialogueText('');
+                                  setVoicePreviewUrl(null);
+                                }}
+                                className="text-[10px] font-bold text-slate-400 hover:text-white cursor-pointer"
+                              >
+                                Clear
+                              </button>
+                            )}
+                          </div>
+                          <textarea
+                            value={dialogueText}
+                            onChange={(e) => setDialogueText(e.target.value)}
+                            rows={3}
+                            placeholder='Type character speech (leave empty for silent video), e.g. "Hey everyone! Welcome to my studio..."'
+                            className="w-full bg-[#080B16] border border-slate-700/80 focus:border-cyan-400 rounded-xl p-2.5 text-xs text-white placeholder-slate-500 focus:outline-none resize-none leading-relaxed"
+                          />
+                          <div className="flex flex-wrap gap-1.5">
+                            {SAMPLE_DIALOGUES.map((sample, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={() => setDialogueText(sample)}
+                                className="text-[10px] px-2 py-0.5 rounded bg-[#121A2D] hover:bg-slate-800 text-slate-300 border border-slate-700/80 cursor-pointer"
+                              >
+                                Sample {idx + 1}
+                              </button>
+                            ))}
+                            {['<laugh>', '<breath>', '<gasp>'].map((tag) => (
+                              <button
+                                key={tag}
+                                type="button"
+                                onClick={() => setDialogueText((prev) => (prev ? `${prev.trim()} ${tag}` : tag))}
+                                className="text-[10px] px-2 py-0.5 rounded bg-violet-950/50 hover:bg-violet-900/60 text-violet-300 border border-violet-500/30 cursor-pointer"
+                              >
+                                + {tag}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-bold uppercase text-slate-400 block">
+                              Character Voice
+                            </label>
+                            <select
+                              value={selectedVoice}
+                              onChange={(e) => setSelectedVoice(e.target.value as CharacterVoiceId)}
+                              className="w-full bg-[#080B16] border border-slate-700 rounded-xl px-2.5 py-2 text-xs font-bold text-white"
+                            >
+                              {CHARACTER_VOICES.map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-bold uppercase text-slate-400 block">
+                              Language
+                            </label>
+                            <select
+                              value={voiceLanguage}
+                              onChange={(e) => setVoiceLanguage(e.target.value)}
+                              className="w-full bg-[#080B16] border border-slate-700 rounded-xl px-2.5 py-2 text-xs font-bold text-white"
+                            >
+                              {VOICE_LANGUAGES.map((l) => (
+                                <option key={l.code} value={l.code}>
+                                  {l.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="text-[10px] font-bold uppercase text-slate-400 block">
+                            Speaking Tone & Delivery
+                          </label>
+                          <select
+                            value={voiceStyle}
+                            onChange={(e) => setVoiceStyle(e.target.value)}
+                            className="w-full bg-[#080B16] border border-slate-700 rounded-xl px-2.5 py-2 text-xs font-medium text-white"
+                          >
+                            {VOICE_STYLES.map((st) => (
+                              <option key={st} value={st}>
+                                {st}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handlePreviewVoice}
+                            disabled={isPreviewingVoice || !dialogueText.trim()}
+                            className="px-3.5 py-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/40 text-xs font-bold transition disabled:opacity-50 cursor-pointer"
+                          >
+                            {isPreviewingVoice ? 'Synthesizing Voice...' : 'Preview Character Voice'}
+                          </button>
+                          {voicePreviewDuration && (
+                            <span className="text-[10px] font-mono text-emerald-300">
+                              ~{voicePreviewDuration}s audio
+                            </span>
+                          )}
+                        </div>
+
+                        {voicePreviewUrl && (
+                          <audio
+                            key={voicePreviewUrl}
+                            src={voicePreviewUrl}
+                            controls
+                            autoPlay
+                            className="w-full h-9 rounded-lg"
+                          />
+                        )}
+                      </>
+                    ) : (
+                      <div className="space-y-2.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleToggleMicRecording}
+                            className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                              isRecordingMic
+                                ? 'bg-rose-600 border-rose-400 text-white animate-pulse'
+                                : 'bg-violet-600/20 hover:bg-violet-600/30 border-violet-500/40 text-violet-200'
+                            }`}
+                          >
+                            {isRecordingMic
+                              ? `Stop Recording (${recordingSeconds}s / 25s)`
+                              : 'Record Voice With Mic'}
+                          </button>
+
+                          <label className="px-3.5 py-2 rounded-xl bg-[#121A2D] hover:bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200 cursor-pointer">
+                            Upload Audio File
+                            <input
+                              type="file"
+                              accept="audio/*"
+                              onChange={handleCustomAudioUpload}
+                              className="hidden"
+                            />
+                          </label>
+                        </div>
+
+                        {customAudioDataUrl && (
+                          <div className="p-2.5 rounded-xl bg-[#080B16] border border-emerald-500/30 space-y-2">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-emerald-300 font-bold truncate">{customAudioName}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCustomAudioDataUrl(null);
+                                  setCustomAudioName('');
+                                }}
+                                className="text-rose-400 font-bold cursor-pointer"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                            <audio src={customAudioDataUrl} controls className="w-full h-9" />
+                          </div>
+                        )}
+
+                        <div className="space-y-1">
+                          <label className="text-[10px] font-bold uppercase text-slate-400 block">
+                            Optional Captions Text (for subtitles on video)
+                          </label>
+                          <input
+                            type="text"
+                            value={dialogueText}
+                            onChange={(e) => setDialogueText(e.target.value)}
+                            placeholder="Optional spoken transcript to display as captions..."
+                            className="w-full bg-[#080B16] border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
+                      <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={showCaptions}
+                          onChange={(e) => setShowCaptions(e.target.checked)}
+                          className="accent-cyan-400"
+                        />
+                        <span>Show speaking captions (subtitles) on the video</span>
+                      </label>
+                      <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={autoMatchAudioDuration}
+                          onChange={(e) => setAutoMatchAudioDuration(e.target.checked)}
+                          className="accent-cyan-400"
+                        />
+                        <span>Auto-extend video length so character finishes speaking</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Model & Cost Control */}
               <div className="space-y-2 pt-2 border-t border-slate-800/80">
                 <label className="text-xs font-bold uppercase tracking-wider text-slate-300 block">
@@ -882,14 +1414,21 @@ export const AiVideoCreator: React.FC = () => {
                       isGenerating ? 'bg-amber-400 animate-ping' : currentVideo ? 'bg-emerald-400' : 'bg-slate-600'
                     }`}
                   />
-                  <span className="text-xs font-bold text-slate-300">
-                    {isGenerating
-                      ? generationStep
-                      : currentVideo
-                      ? `${currentVideo.model} • ${currentVideo.resolution} • ${currentVideo.duration}s (${(
-                          currentVideo.sizeBytes / 1024
-                        ).toFixed(0)} KB)`
-                      : 'AI Video Preview Stage'}
+                  <span className="text-xs font-bold text-slate-300 flex flex-wrap items-center gap-2">
+                    <span>
+                      {isGenerating
+                        ? generationStep
+                        : currentVideo
+                        ? `${currentVideo.model} • ${currentVideo.resolution} • ${currentVideo.duration}s (${(
+                            currentVideo.sizeBytes / 1024
+                          ).toFixed(0)} KB)`
+                        : 'AI Video Preview Stage'}
+                    </span>
+                    {!isGenerating && currentVideo?.hasVoiceAudio && (
+                      <span className="px-2 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 text-[10px] font-bold">
+                        Voice: {currentVideo.voiceLabel || 'Enabled'}
+                      </span>
+                    )}
                   </span>
                 </div>
 

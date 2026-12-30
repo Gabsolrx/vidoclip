@@ -3,7 +3,9 @@ import path from 'path';
 import os from 'os';
 import { spawn } from 'child_process';
 import { InferenceClient } from '@huggingface/inference';
+import { GoogleGenAI } from '@google/genai';
 import { getFfmpegPath, getFfprobePath } from './mediaBinaries';
+import { generatePollinationsSpeech } from './services/pollinations';
 import {
   checkCloudflareFairUseAndReserve,
   estimateCloudflareImageNeurons,
@@ -11,6 +13,17 @@ import {
   getNextUtcMidnightReset,
   markCloudflareQuotaExhaustedToday,
 } from './aiHistoryStore';
+
+// Dedicated v1beta Gemini Audio client for Text-to-Speech (gemini-3.8-flash-lite-tts / gemini-3.8-flash-tts)
+const audioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
 
 export interface AiModelInfo {
   id: string;
@@ -260,6 +273,8 @@ export interface OpenSourceBgRemoveResult {
   commercialUse: boolean;
 }
 
+export type CharacterVoiceId = 'Kore' | 'Zephyr' | 'Puck' | 'Charon' | 'Fenrir';
+
 export interface OpenSourceVideoParams {
   prompt?: string;
   imageBase64?: string;
@@ -270,6 +285,14 @@ export interface OpenSourceVideoParams {
   duration?: number;
   resolution?: '480p' | '720p';
   allowPaidProviders?: boolean;
+  dialogueText?: string;
+  voice?: CharacterVoiceId;
+  voiceStyle?: string;
+  voiceLanguage?: string;
+  customAudioBase64?: string;
+  customAudioMimeType?: string;
+  showCaptions?: boolean;
+  autoMatchAudioDuration?: boolean;
 }
 
 export interface OpenSourceVideoResult {
@@ -278,6 +301,10 @@ export interface OpenSourceVideoResult {
   provider: string;
   license: string;
   commercialUse: boolean;
+  hasVoiceAudio?: boolean;
+  voiceModel?: string;
+  voiceName?: string;
+  durationSec?: number;
 }
 
 export interface PromptEnhancementBreakdown {
@@ -1876,38 +1903,300 @@ function getStyleFilterChain(style: string): string {
   }
 }
 
+const VALID_CHARACTER_VOICES = new Set<CharacterVoiceId>(['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']);
+
+function sanitizeDialogueForCaptions(text: string): string {
+  return text
+    .replace(/<(?:laugh|gasp|breath|sigh|cough|chuckle)>/gi, ' ')
+    .replace(/\|[^|]{1,16}\|/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function formatAssTimestamp(sec: number): string {
+  const clamped = Math.max(0, sec);
+  const hours = Math.floor(clamped / 3600);
+  const mins = Math.floor((clamped % 3600) / 60);
+  const secs = Math.floor(clamped % 60);
+  const cs = Math.floor((clamped - Math.floor(clamped)) * 100);
+  return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+function escapeAssText(line: string): string {
+  return line
+    .replace(/\\/g, '\\\\')
+    .replace(/\{/g, '(')
+    .replace(/\}/g, ')')
+    .replace(/\r?\n/g, '\\N');
+}
+
+function buildCaptionChunks(cleanDialogue: string): string[] {
+  const words = cleanDialogue.split(/\s+/).filter(Boolean);
+  const chunks: string[] = [];
+  let current: string[] = [];
+  let currentLen = 0;
+
+  for (const word of words) {
+    if (current.length >= 6 || (currentLen + word.length + 1 > 34 && current.length > 0)) {
+      chunks.push(current.join(' '));
+      current = [word];
+      currentLen = word.length;
+    } else {
+      current.push(word);
+      currentLen += word.length + 1;
+    }
+  }
+  if (current.length > 0) chunks.push(current.join(' '));
+  return chunks;
+}
+
+async function createAssSubtitleFile(
+  dialogueText: string,
+  audioDurSec: number,
+  targetW: number,
+  targetH: number
+): Promise<string | null> {
+  const clean = sanitizeDialogueForCaptions(dialogueText);
+  if (!clean) return null;
+  const chunks = buildCaptionChunks(clean);
+  if (chunks.length === 0) return null;
+
+  const fontSize = Math.max(24, Math.min(46, Math.round(targetH * 0.04)));
+  const marginV = Math.max(36, Math.round(targetH * 0.085));
+  const totalChars = chunks.reduce((acc, c) => acc + Math.max(4, c.length), 0);
+  const spanStart = 0.08;
+  const spanEnd = Math.max(1.2, audioDurSec - 0.05);
+  const totalSpan = Math.max(0.9, spanEnd - spanStart);
+
+  let cursor = spanStart;
+  const events: string[] = [];
+  chunks.forEach((chunk, idx) => {
+    const weight = Math.max(4, chunk.length) / totalChars;
+    const end = idx === chunks.length - 1 ? spanEnd : Math.min(spanEnd, cursor + totalSpan * weight);
+    events.push(
+      `Dialogue: 0,${formatAssTimestamp(cursor)},${formatAssTimestamp(Math.max(cursor + 0.35, end))},SpeakCap,,0,0,0,,${escapeAssText(chunk)}`
+    );
+    cursor = end;
+  });
+
+  const assContent = [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    `PlayResX: ${targetW}`,
+    `PlayResY: ${targetH}`,
+    'WrapStyle: 2',
+    'ScaledBorderAndShadow: yes',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    `Style: SpeakCap,Noto Sans Display,${fontSize},&H00FFFFFF,&H0000FFFF,&H000B0F1A,&H80080B16,-1,0,0,0,100,100,0,0,1,3,1,2,28,28,${marginV},1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    ...events,
+    '',
+  ].join('\n');
+
+  const assPath = createTempFile('vidoclip_sub', '.ass');
+  await fs.promises.writeFile(assPath, assContent, 'utf8');
+  return assPath;
+}
+
+function escapeFfmpegFilterPath(filePath: string): string {
+  return filePath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+}
+
+export async function synthesizeCharacterSpeech(params: {
+  dialogueText: string;
+  voice?: string;
+  voiceStyle?: string;
+  voiceLanguage?: string;
+}): Promise<{
+  buffer: Buffer;
+  mimeType: string;
+  ext: string;
+  durationSec: number;
+  model: string;
+  provider: string;
+  voice: CharacterVoiceId;
+}> {
+  const cleanText = (params.dialogueText || '').trim().slice(0, 1500);
+  if (!cleanText) {
+    throw new Error('Please enter dialogue for the character to speak.');
+  }
+
+  const chosenVoice: CharacterVoiceId = VALID_CHARACTER_VOICES.has(params.voice as CharacterVoiceId)
+    ? (params.voice as CharacterVoiceId)
+    : 'Kore';
+  const cleanStyle =
+    typeof params.voiceStyle === 'string' && params.voiceStyle.trim()
+      ? params.voiceStyle.trim().slice(0, 120)
+      : 'Natural, expressive character speaking clearly';
+  const cleanLang =
+    typeof params.voiceLanguage === 'string' && /^[a-z]{2}(-[A-Z]{2})?$/.test(params.voiceLanguage.trim())
+      ? params.voiceLanguage.trim()
+      : 'en-US';
+
+  const hasGeminiKey = Boolean((process.env.GEMINI_API_KEY || '').trim());
+  const hasVocalTags = /<(?:laugh|gasp|breath|sigh)>|\|[^|]{1,12}\|/i.test(cleanText);
+
+  let audioBuf: Buffer | null = null;
+  let audioMime = 'audio/wav';
+  let audioExt = '.wav';
+  let usedModel = 'gemini-3.8-flash-lite-tts';
+  let usedProvider = 'Gemini Speech AI';
+
+  if (hasGeminiKey) {
+    const candidateModels = hasVocalTags
+      ? ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']
+      : ['gemini-3.8-flash-lite-tts'];
+
+    let lastErr: unknown = null;
+    for (const ttsModel of candidateModels) {
+      try {
+        const speechConfigPayload: any = [{ language: cleanLang, voice: chosenVoice }];
+
+        const interaction = await audioAi.interactions.create({
+          model: ttsModel,
+          input: [
+            {
+              type: 'text',
+              text: cleanText,
+              annotations: [
+                {
+                  type: 'speech_metadata',
+                  style: cleanStyle,
+                },
+              ],
+            },
+          ],
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: speechConfigPayload,
+          },
+          store: false,
+        });
+
+        const b64 = interaction.output_audio?.data;
+        if (b64) {
+          audioBuf = Buffer.from(b64, 'base64');
+          audioMime = interaction.output_audio?.mime_type || 'audio/wav';
+          audioExt = audioMime.includes('mp3') || audioMime.includes('mpeg') ? '.mp3' : '.wav';
+          usedModel = ttsModel;
+          usedProvider = 'Gemini Speech AI';
+          break;
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+
+    if (!audioBuf && lastErr && !getPollinationsKey()) {
+      const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+      throw new Error(`Character voice generation failed: ${msg}`);
+    }
+  }
+
+  if (!audioBuf && getPollinationsKey()) {
+    const pollinationsVoiceMap: Record<CharacterVoiceId, string> = {
+      Kore: 'nova',
+      Zephyr: 'shimmer',
+      Puck: 'echo',
+      Charon: 'onyx',
+      Fenrir: 'fable',
+    };
+    const polSpeech = await generatePollinationsSpeech({
+      text: sanitizeDialogueForCaptions(cleanText) || cleanText,
+      voice: pollinationsVoiceMap[chosenVoice],
+      format: 'wav',
+      allowPaidProviders: false,
+    });
+    audioBuf = polSpeech.buffer;
+    audioMime = polSpeech.mimeType;
+    audioExt = '.wav';
+    usedModel = polSpeech.model;
+    usedProvider = 'Pollinations Speech API';
+  }
+
+  if (!audioBuf || audioBuf.length < 64) {
+    throw new Error(
+      'Character speech synthesis is not configured on this server (missing GEMINI_API_KEY or POLLINATIONS_API_KEY). You can still upload or record your own voice audio.'
+    );
+  }
+
+  const probePath = createTempFile('vidoclip-tts', audioExt);
+  try {
+    await fs.promises.writeFile(probePath, audioBuf);
+    const info = await runFfprobeInfo(probePath);
+    return {
+      buffer: audioBuf,
+      mimeType: audioMime,
+      ext: audioExt,
+      durationSec: Math.max(0.8, info.durationSec),
+      model: usedModel,
+      provider: usedProvider,
+      voice: chosenVoice,
+    };
+  } finally {
+    await cleanupFiles([probePath]);
+  }
+}
+
 async function normalizeAndExtendVideo(
   rawVideoPath: string,
   targetW: number,
   targetH: number,
   desiredDurationSec: number,
-  style: string
+  style: string,
+  options?: { audioPath?: string | null; assPath?: string | null }
 ): Promise<Buffer> {
   const outPath = createTempFile('os-vid-final', '.mp4');
   try {
     const info = await runFfprobeInfo(rawVideoPath);
     const loopsNeeded =
-      desiredDurationSec > info.durationSec + 0.4
+      desiredDurationSec > info.durationSec + 0.35
         ? Math.ceil(desiredDurationSec / info.durationSec) - 1
         : 0;
     const styleEq = getStyleFilterChain(style);
+    const vfParts = [
+      `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=fast_bilinear`,
+      `crop=${targetW}:${targetH}`,
+      styleEq,
+      'setsar=1',
+    ];
+    if (options?.assPath) {
+      vfParts.push(`subtitles='${escapeFfmpegFilterPath(options.assPath)}'`);
+    }
+    vfParts.push('format=yuv420p');
 
     const args: string[] = ['-y', '-threads', '0'];
-    if (loopsNeeded > 0) args.push('-stream_loop', String(Math.min(5, loopsNeeded)));
+    if (loopsNeeded > 0) args.push('-stream_loop', String(Math.min(8, loopsNeeded)));
+    args.push('-i', rawVideoPath);
+    if (options?.audioPath) {
+      args.push('-i', options.audioPath);
+      args.push('-map', '0:v:0', '-map', '1:a:0');
+    }
     args.push(
-      '-i', rawVideoPath,
       '-t', String(desiredDurationSec),
-      '-vf', `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${targetW}:${targetH},${styleEq},setsar=1,format=yuv420p`,
+      '-vf', vfParts.join(','),
       '-r', '30',
       '-c:v', 'libx264',
       '-preset', 'veryfast',
-      '-crf', '20',
-      '-an',
-      '-movflags', '+faststart',
-      '-f', 'mp4',
-      outPath
+      '-crf', '20'
     );
-    await runFfmpegLocal(args, 120000);
+    if (options?.audioPath) {
+      args.push(
+        '-af', `apad=whole_dur=${desiredDurationSec}`,
+        '-c:a', 'aac',
+        '-b:a', '128k',
+        '-ar', '44100',
+        '-ac', '2'
+      );
+    } else {
+      args.push('-an');
+    }
+    args.push('-movflags', '+faststart', '-f', 'mp4', outPath);
+    await runFfmpegLocal(args, 150000);
     return await fs.promises.readFile(outPath);
   } finally {
     await cleanupFiles([outPath]);
@@ -1995,6 +2284,9 @@ async function renderHighQualityMotionFromImage(params: {
   durationSec: number;
   motion: string;
   style: string;
+  audioPath?: string | null;
+  assPath?: string | null;
+  isSpeakingCharacter?: boolean;
 }): Promise<Buffer> {
   const inImg = createTempFile('os-anim-in', '.png');
   const outMp4 = createTempFile('os-anim-out', '.mp4');
@@ -2012,61 +2304,112 @@ async function renderHighQualityMotionFromImage(params: {
     let xExpr = 'iw/2-(iw/zoom/2)';
     let yExpr = 'ih/2-(ih/zoom/2)';
 
-    switch (params.motion) {
-      case 'zoom-out':
-        zExpr = `1.18-0.16*(on/${totalFrames})`;
-        break;
-      case 'pan-right':
-        zExpr = '1.16';
-        xExpr = `(iw-iw/zoom)*(on/${totalFrames})`;
-        break;
-      case 'pan-left':
-        zExpr = '1.16';
-        xExpr = `(iw-iw/zoom)*(1-on/${totalFrames})`;
-        break;
-      case 'tilt-up':
-        zExpr = '1.16';
-        yExpr = `(ih-ih/zoom)*(1-on/${totalFrames})`;
-        break;
-      case 'orbit':
-        zExpr = `1.12+0.05*sin(PI*on/${totalFrames})`;
-        xExpr = `(iw/2-(iw/zoom/2))+(iw*0.04)*sin(2*PI*on/${totalFrames})`;
-        yExpr = `(ih/2-(ih/zoom/2))+(ih*0.03)*cos(2*PI*on/${totalFrames})`;
-        break;
-      case 'zoom-in':
-      default:
-        zExpr = `1+0.16*(on/${totalFrames})`;
-        break;
+    if (params.isSpeakingCharacter) {
+      // Natural speaking breathing & subtle expressive head-nod cadence around the character
+      switch (params.motion) {
+        case 'zoom-out':
+          zExpr = `1.16-0.12*(on/${totalFrames})+0.012*sin(2*PI*on/38)`;
+          yExpr = `ih/2-(ih/zoom/2)+ih*0.008*sin(2*PI*on/29)`;
+          break;
+        case 'pan-right':
+          zExpr = `1.15+0.012*sin(2*PI*on/36)`;
+          xExpr = `(iw-iw/zoom)*(on/${totalFrames})`;
+          yExpr = `ih/2-(ih/zoom/2)+ih*0.008*sin(2*PI*on/29)`;
+          break;
+        case 'pan-left':
+          zExpr = `1.15+0.012*sin(2*PI*on/36)`;
+          xExpr = `(iw-iw/zoom)*(1-on/${totalFrames})`;
+          yExpr = `ih/2-(ih/zoom/2)+ih*0.008*sin(2*PI*on/29)`;
+          break;
+        case 'tilt-up':
+          zExpr = `1.15+0.012*sin(2*PI*on/36)`;
+          yExpr = `(ih-ih/zoom)*(1-on/${totalFrames})`;
+          break;
+        case 'orbit':
+          zExpr = `1.12+0.035*sin(PI*on/${totalFrames})+0.012*sin(2*PI*on/36)`;
+          xExpr = `(iw/2-(iw/zoom/2))+(iw*0.028)*sin(2*PI*on/${totalFrames})`;
+          yExpr = `(ih/2-(ih/zoom/2))+(ih*0.02)*cos(2*PI*on/${totalFrames})+ih*0.007*sin(2*PI*on/27)`;
+          break;
+        case 'zoom-in':
+        default:
+          zExpr = `1.04+0.11*(on/${totalFrames})+0.014*sin(2*PI*on/36)`;
+          xExpr = `iw/2-(iw/zoom/2)+iw*0.006*sin(2*PI*on/53)`;
+          yExpr = `ih/2-(ih/zoom/2)+ih*0.008*sin(2*PI*on/29)`;
+          break;
+      }
+    } else {
+      switch (params.motion) {
+        case 'zoom-out':
+          zExpr = `1.18-0.16*(on/${totalFrames})`;
+          break;
+        case 'pan-right':
+          zExpr = '1.16';
+          xExpr = `(iw-iw/zoom)*(on/${totalFrames})`;
+          break;
+        case 'pan-left':
+          zExpr = '1.16';
+          xExpr = `(iw-iw/zoom)*(1-on/${totalFrames})`;
+          break;
+        case 'tilt-up':
+          zExpr = '1.16';
+          yExpr = `(ih-ih/zoom)*(1-on/${totalFrames})`;
+          break;
+        case 'orbit':
+          zExpr = `1.12+0.05*sin(PI*on/${totalFrames})`;
+          xExpr = `(iw/2-(iw/zoom/2))+(iw*0.04)*sin(2*PI*on/${totalFrames})`;
+          yExpr = `(ih/2-(ih/zoom/2))+(ih*0.03)*cos(2*PI*on/${totalFrames})`;
+          break;
+        case 'zoom-in':
+        default:
+          zExpr = `1+0.16*(on/${totalFrames})`;
+          break;
+      }
     }
 
     const styleEq = getStyleFilterChain(params.style);
-    const vf = [
+    const vfParts = [
       `scale=${superW}:${superH}:force_original_aspect_ratio=increase:flags=bilinear`,
       `crop=${superW}:${superH}`,
       `zoompan=z='${zExpr}':x='${xExpr}':y='${yExpr}':d=${totalFrames}:s=${params.targetW}x${params.targetH}:fps=${fps}`,
       styleEq,
       'setsar=1',
-      'format=yuv420p',
-    ].join(',');
+    ];
+    if (params.assPath) {
+      vfParts.push(`subtitles='${escapeFfmpegFilterPath(params.assPath)}'`);
+    }
+    vfParts.push('format=yuv420p');
 
-    await runFfmpegLocal(
-      [
-        '-y',
-        '-threads', '0',
-        '-loop', '1',
-        '-i', inImg,
-        '-vf', vf,
-        '-t', String(params.durationSec),
-        '-c:v', 'libx264',
-        '-preset', 'veryfast',
-        '-crf', '19',
-        '-an',
-        '-movflags', '+faststart',
-        '-f', 'mp4',
-        outMp4,
-      ],
-      120000
+    const args: string[] = [
+      '-y',
+      '-threads', '0',
+      '-loop', '1',
+      '-i', inImg,
+    ];
+    if (params.audioPath) {
+      args.push('-i', params.audioPath);
+      args.push('-map', '0:v:0', '-map', '1:a:0');
+    }
+    args.push(
+      '-vf', vfParts.join(','),
+      '-t', String(params.durationSec),
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '19'
     );
+    if (params.audioPath) {
+      args.push(
+        '-af', `apad=whole_dur=${params.durationSec}`,
+        '-c:a', 'aac',
+        '-b:a', '128k',
+        '-ar', '44100',
+        '-ac', '2'
+      );
+    } else {
+      args.push('-an');
+    }
+    args.push('-movflags', '+faststart', '-f', 'mp4', outMp4);
+
+    await runFfmpegLocal(args, 150000);
 
     return await fs.promises.readFile(outMp4);
   } finally {
@@ -2087,10 +2430,20 @@ export async function generateOpenSourceVideo(
     duration = 5,
     resolution = '720p',
     allowPaidProviders = false,
+    dialogueText = '',
+    voice = 'Kore',
+    voiceStyle,
+    voiceLanguage = 'en-US',
+    customAudioBase64,
+    customAudioMimeType,
+    showCaptions = true,
+    autoMatchAudioDuration = true,
   } = params;
 
   const cleanPrompt = prompt.trim().slice(0, 750);
-  const durSec = Math.min(10, Math.max(3, Math.round(Number(duration) || 5)));
+  const cleanDialogue = typeof dialogueText === 'string' ? dialogueText.trim().slice(0, 1500) : '';
+  const hasCustomAudio = typeof customAudioBase64 === 'string' && customAudioBase64.length > 64;
+  const requestedDurSec = Math.min(20, Math.max(3, Math.round(Number(duration) || 5)));
   const { targetW, targetH, ltxW, ltxH } = getTargetVideoDimensions(aspectRatio, resolution);
   const styleDesc = VIDEO_STYLE_HINTS[String(style)] || VIDEO_STYLE_HINTS.cinematic;
   const motionDesc = VIDEO_MOTION_HINTS[String(motion)] || VIDEO_MOTION_HINTS['zoom-in'];
@@ -2105,113 +2458,211 @@ export async function generateOpenSourceVideo(
     uploadedImageBytes = (await convertImageBufferToPng(rawBuf, '.png')).buffer;
   }
 
-  const fullVideoPrompt = hasUploadedImage
-    ? `${cleanPrompt ? cleanPrompt + '. ' : ''}Animate smoothly with ${styleDesc}, ${motionDesc}.`
-    : `${cleanPrompt}. ${styleDesc}, ${motionDesc}.`;
+  let voiceAudioPath: string | null = null;
+  let subtitleAssPath: string | null = null;
+  let voiceModelUsed: string | undefined;
+  let voiceNameUsed: string | undefined;
+  let effectiveDurSec = requestedDurSec;
 
-  const hfToken = getHfToken();
-  const wantsWanModel = model.startsWith('Wan-AI/');
-
-  // Cost Control Guard: Wan2.2-TI2V-5B & Wan2.1 only run on HF Inference Providers (fal-ai / wavespeed)
-  if (wantsWanModel) {
-    if (!hfToken) {
-      throw new Error(
-        `${model} runs via Hugging Face Inference Providers and requires HF_TOKEN in AI Studio Secrets. Select the free Lightricks/LTX-Video-Distilled model or configure HF_TOKEN.`
-      );
+  try {
+    // Prepare spoken voice track FIRST so video length & speaking lip-movement match dialogue cleanly
+    if (hasCustomAudio && customAudioBase64) {
+      const cleanAudioB64 = customAudioBase64.includes(',') ? customAudioBase64.split(',')[1] : customAudioBase64;
+      const rawAudioBuf = Buffer.from(cleanAudioB64, 'base64');
+      if (rawAudioBuf.length > 25 * 1024 * 1024) {
+        throw new Error('Uploaded voice audio must be under 25MB.');
+      }
+      const extHint = (customAudioMimeType || '').includes('webm')
+        ? '.webm'
+        : (customAudioMimeType || '').includes('mp3') || (customAudioMimeType || '').includes('mpeg')
+        ? '.mp3'
+        : (customAudioMimeType || '').includes('ogg')
+        ? '.ogg'
+        : (customAudioMimeType || '').includes('mp4') || (customAudioMimeType || '').includes('m4a')
+        ? '.m4a'
+        : '.wav';
+      voiceAudioPath = createTempFile('vidoclip-custom-voice', extHint);
+      await fs.promises.writeFile(voiceAudioPath, rawAudioBuf);
+      const audioInfo = await runFfprobeInfo(voiceAudioPath);
+      if (autoMatchAudioDuration !== false) {
+        effectiveDurSec = Math.min(25, Math.max(requestedDurSec, Number((audioInfo.durationSec + 0.35).toFixed(2))));
+      }
+      voiceModelUsed = 'User Voice Track';
+      voiceNameUsed = 'Custom Audio';
+      if (showCaptions && cleanDialogue) {
+        subtitleAssPath = await createAssSubtitleFile(cleanDialogue, audioInfo.durationSec, targetW, targetH);
+      }
+    } else if (cleanDialogue) {
+      const speech = await synthesizeCharacterSpeech({
+        dialogueText: cleanDialogue,
+        voice,
+        voiceStyle,
+        voiceLanguage,
+      });
+      voiceAudioPath = createTempFile('vidoclip-voice', speech.ext);
+      await fs.promises.writeFile(voiceAudioPath, speech.buffer);
+      voiceModelUsed = speech.model;
+      voiceNameUsed = speech.voice;
+      if (autoMatchAudioDuration !== false) {
+        effectiveDurSec = Math.min(25, Math.max(requestedDurSec, Number((speech.durationSec + 0.35).toFixed(2))));
+      }
+      if (showCaptions) {
+        subtitleAssPath = await createAssSubtitleFile(cleanDialogue, speech.durationSec, targetW, targetH);
+      }
     }
-    if (!allowPaidProviders) {
-      throw new Error(
-        `${model} uses paid/credit-metered Hugging Face Inference Providers (fal-ai / wavespeed). Paid inference is not enabled automatically—toggle "Authorize HF Inference Providers" to proceed or choose free Lightricks/LTX-Video-Distilled.`
-      );
+
+    const isSpeakingCharacter = Boolean(voiceAudioPath);
+    const speakingDirective = isSpeakingCharacter
+      ? ' The character looks naturally toward the camera and speaks expressively with authentic lip movement, blinking, and gentle head gestures.'
+      : '';
+
+    const fullVideoPrompt = hasUploadedImage
+      ? `${cleanPrompt ? cleanPrompt + '. ' : ''}Animate smoothly with ${styleDesc}, ${motionDesc}.${speakingDirective}`
+      : `${cleanPrompt}. ${styleDesc}, ${motionDesc}.${speakingDirective}`;
+
+    const hfToken = getHfToken();
+    const wantsWanModel = model.startsWith('Wan-AI/');
+
+    // Cost Control Guard: Wan2.2-TI2V-5B & Wan2.1 only run on HF Inference Providers (fal-ai / wavespeed)
+    if (wantsWanModel) {
+      if (!hfToken) {
+        throw new Error(
+          `${model} runs via Hugging Face Inference Providers and requires HF_TOKEN in AI Studio Secrets. Select the free Lightricks/LTX-Video-Distilled model or configure HF_TOKEN.`
+        );
+      }
+      if (!allowPaidProviders) {
+        throw new Error(
+          `${model} uses paid/credit-metered Hugging Face Inference Providers (fal-ai / wavespeed). Paid inference is not enabled automatically—toggle "Authorize HF Inference Providers" to proceed or choose free Lightricks/LTX-Video-Distilled.`
+        );
+      }
+
+      try {
+        const client = new InferenceClient(hfToken);
+        const videoBlob =
+          hasUploadedImage && uploadedImageBytes
+            ? await client.imageToVideo(
+                {
+                  provider: 'auto',
+                  model: model === 'Wan-AI/Wan2.2-TI2V-5B' ? 'Wan-AI/Wan2.2-TI2V-5B' : 'Wan-AI/Wan2.1-I2V-14B-720P',
+                  inputs: new Blob([new Uint8Array(uploadedImageBytes)], { type: 'image/png' }),
+                  parameters: { prompt: fullVideoPrompt },
+                },
+                { signal: AbortSignal.timeout(120000) }
+              )
+            : await client.textToVideo(
+                {
+                  provider: 'auto',
+                  model,
+                  inputs: fullVideoPrompt,
+                },
+                { signal: AbortSignal.timeout(120000) }
+              );
+
+        const rawVid = Buffer.from(await videoBlob.arrayBuffer());
+        if (rawVid.length > 5000) {
+          const tmpRaw = createTempFile('hf-wan-raw', '.mp4');
+          try {
+            await fs.promises.writeFile(tmpRaw, rawVid);
+            const finalBuf = await normalizeAndExtendVideo(tmpRaw, targetW, targetH, effectiveDurSec, style, {
+              audioPath: voiceAudioPath,
+              assPath: subtitleAssPath,
+            });
+            return {
+              buffer: finalBuf,
+              model,
+              provider: 'HuggingFace Inference Provider',
+              license: 'Apache-2.0',
+              commercialUse: true,
+              hasVoiceAudio: isSpeakingCharacter,
+              voiceModel: voiceModelUsed,
+              voiceName: voiceNameUsed,
+              durationSec: effectiveDurSec,
+            };
+          } finally {
+            await cleanupFiles([tmpRaw]);
+          }
+        }
+        throw new Error(`Provider returned an empty video payload for ${model}.`);
+      } catch (err) {
+        const classified = classifyProviderError(err, model);
+        throw new Error(classified.message);
+      }
     }
 
+    // Free Open-Source LTX-Video-Distilled Engine (supports both Text-to-Video and Image-to-Video)
     try {
-      const client = new InferenceClient(hfToken);
-      const videoBlob =
-        hasUploadedImage && uploadedImageBytes
-          ? await client.imageToVideo(
-              {
-                provider: 'auto',
-                model: model === 'Wan-AI/Wan2.2-TI2V-5B' ? 'Wan-AI/Wan2.2-TI2V-5B' : 'Wan-AI/Wan2.1-I2V-14B-720P',
-                inputs: new Blob([new Uint8Array(uploadedImageBytes)], { type: 'image/png' }),
-                parameters: { prompt: fullVideoPrompt },
-              },
-              { signal: AbortSignal.timeout(120000) }
-            )
-          : await client.textToVideo(
-              {
-                provider: 'auto',
-                model,
-                inputs: fullVideoPrompt,
-              },
-              { signal: AbortSignal.timeout(120000) }
-            );
+      const rawLtxBytes = await tryLtxVideoSpace({
+        prompt: fullVideoPrompt,
+        imageBuffer: uploadedImageBytes,
+        ltxW,
+        ltxH,
+        durationSec: Math.min(5, effectiveDurSec),
+      });
 
-      const rawVid = Buffer.from(await videoBlob.arrayBuffer());
-      if (rawVid.length > 5000) {
-        const tmpRaw = createTempFile('hf-wan-raw', '.mp4');
+      if (rawLtxBytes && rawLtxBytes.length > 5000) {
+        const tmpLtx = createTempFile('ltx-raw', '.mp4');
         try {
-          await fs.promises.writeFile(tmpRaw, rawVid);
-          const finalBuf = await normalizeAndExtendVideo(tmpRaw, targetW, targetH, durSec, style);
+          await fs.promises.writeFile(tmpLtx, rawLtxBytes);
+          const finalBuf = await normalizeAndExtendVideo(tmpLtx, targetW, targetH, effectiveDurSec, style, {
+            audioPath: voiceAudioPath,
+            assPath: subtitleAssPath,
+          });
           return {
             buffer: finalBuf,
-            model,
-            provider: 'HuggingFace Inference Provider',
-            license: 'Apache-2.0',
+            model: isSpeakingCharacter ? 'Lightricks/LTX-Video-Distilled + Voice' : 'Lightricks/LTX-Video-Distilled',
+            provider: 'HF Space (Free)',
+            license: 'LTX Open License',
             commercialUse: true,
+            hasVoiceAudio: isSpeakingCharacter,
+            voiceModel: voiceModelUsed,
+            voiceName: voiceNameUsed,
+            durationSec: effectiveDurSec,
           };
         } finally {
-          await cleanupFiles([tmpRaw]);
+          await cleanupFiles([tmpLtx]);
         }
       }
-      throw new Error(`Provider returned an empty video payload for ${model}.`);
     } catch (err) {
-      const classified = classifyProviderError(err, model);
-      throw new Error(classified.message);
+      console.warn('LTX-Video Space busy, using FLUX keyframe + camera motion:', err instanceof Error ? err.message : err);
     }
-  }
 
-  // Free Open-Source LTX-Video-Distilled Engine (supports both Text-to-Video and Image-to-Video)
-  try {
-    const rawLtxBytes = await tryLtxVideoSpace({
-      prompt: fullVideoPrompt,
-      imageBuffer: uploadedImageBytes,
-      ltxW,
-      ltxH,
-      durationSec: durSec,
-    });
-
-    if (rawLtxBytes && rawLtxBytes.length > 5000) {
-      const tmpLtx = createTempFile('ltx-raw', '.mp4');
-      try {
-        await fs.promises.writeFile(tmpLtx, rawLtxBytes);
-        const finalBuf = await normalizeAndExtendVideo(tmpLtx, targetW, targetH, durSec, style);
-        return {
-          buffer: finalBuf,
-          model: 'Lightricks/LTX-Video-Distilled',
-          provider: 'HF Space (Free)',
-          license: 'LTX Open License',
-          commercialUse: true,
-        };
-      } finally {
-        await cleanupFiles([tmpLtx]);
+    // Fallback: Generate prompt-accurate FLUX keyframe & render cinema / speaking motion with synced audio
+    let sourceImageBuffer = uploadedImageBytes;
+    if (!sourceImageBuffer) {
+      const cf = getCloudflareCredentials();
+      const cfQuota = getCloudflareQuotaSummary(cf.configured);
+      let imgResult: OpenSourceImageResult | null = null;
+      const keyframePrompt = isSpeakingCharacter
+        ? `${cleanPrompt}, clear face looking toward camera`
+        : cleanPrompt;
+      if (cf.configured && !cfQuota.exhausted) {
+        try {
+          imgResult = await generateOpenSourceImage({
+            prompt: keyframePrompt,
+            model: '@cf/black-forest-labs/flux-1-schnell',
+            style:
+              style === '3d-pixar'
+                ? 'cinematic-3d'
+                : style === 'documentary'
+                ? 'photorealistic'
+                : style === 'neon-abstract'
+                ? 'cyberpunk'
+                : style,
+            aspectRatio,
+            quality: 'standard',
+            variations: 1,
+            allowPaidProviders: false,
+            clientIp: 'video-keyframe',
+            userId: 'system-video',
+          });
+        } catch {
+          imgResult = null;
+        }
       }
-    }
-  } catch (err) {
-    console.warn('LTX-Video Space busy, using FLUX keyframe + camera motion:', err instanceof Error ? err.message : err);
-  }
-
-  // Honest Fallback for Free LTX-Video: Generate prompt-accurate FLUX keyframe & render 2x-supersampled cinema motion
-  let sourceImageBuffer = uploadedImageBytes;
-  if (!sourceImageBuffer) {
-    const cf = getCloudflareCredentials();
-    const cfQuota = getCloudflareQuotaSummary(cf.configured);
-    let imgResult: OpenSourceImageResult | null = null;
-    if (cf.configured && !cfQuota.exhausted) {
-      try {
+      if (!imgResult) {
         imgResult = await generateOpenSourceImage({
-          prompt: cleanPrompt,
-          model: '@cf/black-forest-labs/flux-1-schnell',
+          prompt: keyframePrompt,
+          model: 'black-forest-labs/FLUX.1-schnell',
           style:
             style === '3d-pixar'
               ? 'cinematic-3d'
@@ -2223,53 +2674,44 @@ export async function generateOpenSourceVideo(
           aspectRatio,
           quality: 'standard',
           variations: 1,
-          allowPaidProviders: false,
-          clientIp: 'video-keyframe',
-          userId: 'system-video',
+          allowPaidProviders: Boolean(allowPaidProviders),
+          maxRateLimitWaitSec: 48,
         });
-      } catch {
-        imgResult = null;
       }
+      const b64 = imgResult.dataUrl.includes(',') ? imgResult.dataUrl.split(',')[1] : imgResult.dataUrl;
+      sourceImageBuffer = Buffer.from(b64, 'base64');
     }
-    if (!imgResult) {
-      imgResult = await generateOpenSourceImage({
-        prompt: cleanPrompt,
-        model: 'black-forest-labs/FLUX.1-schnell',
-        style:
-          style === '3d-pixar'
-            ? 'cinematic-3d'
-            : style === 'documentary'
-            ? 'photorealistic'
-            : style === 'neon-abstract'
-            ? 'cyberpunk'
-            : style,
-        aspectRatio,
-        quality: 'standard',
-        variations: 1,
-        allowPaidProviders: Boolean(allowPaidProviders),
-        maxRateLimitWaitSec: 48,
-      });
-    }
-    const b64 = imgResult.dataUrl.includes(',') ? imgResult.dataUrl.split(',')[1] : imgResult.dataUrl;
-    sourceImageBuffer = Buffer.from(b64, 'base64');
+
+    const animatedMp4 = await renderHighQualityMotionFromImage({
+      imageBuffer: sourceImageBuffer,
+      targetW,
+      targetH,
+      durationSec: effectiveDurSec,
+      motion,
+      style,
+      audioPath: voiceAudioPath,
+      assPath: subtitleAssPath,
+      isSpeakingCharacter,
+    });
+
+    return {
+      buffer: animatedMp4,
+      model: hasUploadedImage
+        ? isSpeakingCharacter
+          ? 'Speaking Character Animator + Voice'
+          : 'Cinema-Motion Image Animator'
+        : isSpeakingCharacter
+        ? 'FLUX.1-schnell + Speaking Voice'
+        : 'FLUX.1-schnell + Cinema Motion',
+      provider: 'Open-Source AI Keyframe Pipeline',
+      license: 'Apache-2.0',
+      commercialUse: true,
+      hasVoiceAudio: isSpeakingCharacter,
+      voiceModel: voiceModelUsed,
+      voiceName: voiceNameUsed,
+      durationSec: effectiveDurSec,
+    };
+  } finally {
+    await cleanupFiles([voiceAudioPath || '', subtitleAssPath || '']);
   }
-
-  const animatedMp4 = await renderHighQualityMotionFromImage({
-    imageBuffer: sourceImageBuffer,
-    targetW,
-    targetH,
-    durationSec: durSec,
-    motion,
-    style,
-  });
-
-  return {
-    buffer: animatedMp4,
-    model: hasUploadedImage
-      ? 'Cinema-Motion Image Animator'
-      : 'FLUX.1-schnell + Cinema Motion',
-    provider: 'Open-Source AI Keyframe Pipeline',
-    license: 'Apache-2.0',
-    commercialUse: true,
-  };
 }

@@ -11,6 +11,7 @@ import { getFfmpegPath, getFfprobePath } from './src/server/mediaBinaries';
 import { PersistentSupabaseSessionStore } from './src/server/sessionStore';
 import {
   AI_MODEL_CATALOG,
+  CharacterVoiceId,
   checkHuggingFaceAvailability,
   classifyProviderError,
   editImageWithHuggingFace,
@@ -20,6 +21,7 @@ import {
   getCloudflareCredentials,
   removeOpenSourceImageBackground,
   replaceImageBackgroundServer,
+  synthesizeCharacterSpeech,
 } from './src/server/openSourceAi';
 import {
   checkOutputAssetExists,
@@ -2300,7 +2302,36 @@ async function startServer() {
     }
   });
 
-  // AI Video Generation (Supports both Async Queue Polling + Direct MP4 response)
+  // AI Character Voice Preview (/api/ai/video-voice-preview)
+  app.post('/api/ai/video-voice-preview', requireUserOrAdminAuth, aiMediaRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const { dialogueText, voice, voiceStyle, voiceLanguage } = req.body || {};
+      const cleanDialogue = typeof dialogueText === 'string' ? dialogueText.trim().slice(0, 1500) : '';
+      if (!cleanDialogue) {
+        res.status(400).json({ error: 'Please enter dialogue lines for the character to speak.' });
+        return;
+      }
+      const speech = await synthesizeCharacterSpeech({
+        dialogueText: cleanDialogue,
+        voice: typeof voice === 'string' ? voice : undefined,
+        voiceStyle: typeof voiceStyle === 'string' ? voiceStyle : undefined,
+        voiceLanguage: typeof voiceLanguage === 'string' ? voiceLanguage : undefined,
+      });
+      res.json({
+        dataUrl: `data:${speech.mimeType};base64,${speech.buffer.toString('base64')}`,
+        mimeType: speech.mimeType,
+        durationSec: Number(speech.durationSec.toFixed(2)),
+        model: speech.model,
+        provider: speech.provider,
+        voice: speech.voice,
+      });
+    } catch (err: unknown) {
+      const classified = classifyProviderError(err, 'gemini-3.8-flash-lite-tts');
+      res.status(classified.status).json({ error: classified.message });
+    }
+  });
+
+  // AI Video Generation (Supports both Async Queue Polling + Direct MP4 response + Speaking Character Voice)
   const handleAiVideoGeneration = async (req: Request, res: Response) => {
     const {
       prompt,
@@ -2314,10 +2345,21 @@ async function startServer() {
       allowPaidProviders = false,
       enhancedPrompt,
       async: asyncMode = false,
+      dialogueText,
+      voice = 'Kore',
+      voiceStyle,
+      voiceLanguage = 'en-US',
+      customAudioBase64,
+      customAudioMimeType,
+      showCaptions = true,
+      autoMatchAudioDuration = true,
     } = req.body || {};
     const verifiedUserId = await resolveVerifiedActorId(req);
 
     const cleanPrompt = typeof prompt === 'string' ? prompt.trim().slice(0, 800) : '';
+    const cleanDialogue = typeof dialogueText === 'string' ? dialogueText.trim().slice(0, 1500) : '';
+    const hasCustomAudio = typeof customAudioBase64 === 'string' && customAudioBase64.length > 64;
+    const hasVoiceTrack = Boolean(cleanDialogue || hasCustomAudio);
     const hasImage = typeof imageBase64 === 'string' && imageBase64.length > 64;
 
     if (!cleanPrompt && !hasImage) {
@@ -2326,7 +2368,7 @@ async function startServer() {
     }
     if (!checkAiDailyLimit(res)) return;
 
-    const durSec = Math.min(10, Math.max(3, Math.round(Number(duration) || 5)));
+    const durSec = Math.min(20, Math.max(3, Math.round(Number(duration) || 5)));
     const safeAspect: '9:16' | '16:9' | '1:1' | '4:5' =
       aspectRatio === '16:9' || aspectRatio === '1:1' || aspectRatio === '4:5'
         ? aspectRatio
@@ -2340,6 +2382,10 @@ async function startServer() {
       motion === 'orbit'
         ? motion
         : 'zoom-in';
+    const safeVoice: CharacterVoiceId =
+      voice === 'Zephyr' || voice === 'Puck' || voice === 'Charon' || voice === 'Fenrir'
+        ? voice
+        : 'Kore';
     const safeModel = typeof model === 'string' && model.trim() ? model.trim() : 'Lightricks/LTX-Video-Distilled';
     const jobId = `vidjob-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
@@ -2351,11 +2397,15 @@ async function startServer() {
         modelName: safeModel,
         provider: safeModel.startsWith('Wan-AI/') ? 'HuggingFace Inference Provider' : 'HF Space (Free)',
         license: safeModel.startsWith('Wan-AI/') ? 'Apache-2.0' : 'LTX Open License',
-        originalPrompt: cleanPrompt || 'Image-to-Video Animation',
+        originalPrompt: cleanDialogue
+          ? `${cleanPrompt || 'Speaking Character'} — "${cleanDialogue.slice(0, 120)}"`
+          : cleanPrompt || 'Image-to-Video Animation',
         enhancedPrompt: typeof enhancedPrompt === 'string' ? enhancedPrompt : undefined,
         status: 'queued',
         progress: 10,
-        statusMessage: 'Queued for AI video generation...',
+        statusMessage: hasVoiceTrack
+          ? 'Queued for character voice & speaking animation...'
+          : 'Queued for AI video generation...',
       });
 
       // Kick off background processing immediately
@@ -2364,7 +2414,9 @@ async function startServer() {
           await updateAiGenerationStatus(jobId, {
             status: 'processing',
             progress: 28,
-            statusMessage: hasImage
+            statusMessage: hasVoiceTrack
+              ? 'Synthesizing character speech & rendering talking video...'
+              : hasImage
               ? `Animating uploaded image with ${safeModel}...`
               : `Synthesizing AI video frames with ${safeModel}...`,
           });
@@ -2379,6 +2431,14 @@ async function startServer() {
             duration: durSec,
             resolution: safeResolution,
             allowPaidProviders: Boolean(allowPaidProviders),
+            dialogueText: cleanDialogue || undefined,
+            voice: safeVoice,
+            voiceStyle: typeof voiceStyle === 'string' ? voiceStyle : undefined,
+            voiceLanguage: typeof voiceLanguage === 'string' ? voiceLanguage : undefined,
+            customAudioBase64: hasCustomAudio ? customAudioBase64 : undefined,
+            customAudioMimeType: typeof customAudioMimeType === 'string' ? customAudioMimeType : undefined,
+            showCaptions: showCaptions !== false,
+            autoMatchAudioDuration: autoMatchAudioDuration !== false,
           });
 
           const filename = `ai_video_${safeAspect.replace(':', 'x')}_${durSec}s.mp4`;
@@ -2440,6 +2500,14 @@ async function startServer() {
         duration: durSec,
         resolution: safeResolution,
         allowPaidProviders: Boolean(allowPaidProviders),
+        dialogueText: cleanDialogue || undefined,
+        voice: safeVoice,
+        voiceStyle: typeof voiceStyle === 'string' ? voiceStyle : undefined,
+        voiceLanguage: typeof voiceLanguage === 'string' ? voiceLanguage : undefined,
+        customAudioBase64: hasCustomAudio ? customAudioBase64 : undefined,
+        customAudioMimeType: typeof customAudioMimeType === 'string' ? customAudioMimeType : undefined,
+        showCaptions: showCaptions !== false,
+        autoMatchAudioDuration: autoMatchAudioDuration !== false,
       });
 
       const diskUrl = await saveOutputFileToDurableStorage(jobId, result.buffer, '.mp4', 'video/mp4');
@@ -2451,7 +2519,9 @@ async function startServer() {
         modelName: result.model,
         provider: result.provider,
         license: result.license,
-        originalPrompt: cleanPrompt || 'Image-to-Video Animation',
+        originalPrompt: cleanDialogue
+          ? `${cleanPrompt || 'Speaking Character'} — "${cleanDialogue.slice(0, 120)}"`
+          : cleanPrompt || 'Image-to-Video Animation',
         enhancedPrompt: typeof enhancedPrompt === 'string' ? enhancedPrompt : undefined,
         status: 'completed',
         progress: 100,
