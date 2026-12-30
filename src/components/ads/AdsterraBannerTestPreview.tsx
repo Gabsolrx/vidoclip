@@ -1,5 +1,6 @@
 import React from 'react';
-import { ADSTERRA_PUBLISHER_CODES, AdsterraBannerSize } from '../../config/adsterra';
+import { AdsterraBannerSize } from '../../config/adsterra';
+import { useAdsterra } from '../../context/AdsterraContext';
 import { AdsterraAdContainer } from './AdsterraAdContainer';
 
 interface AdsterraBannerTestPreviewProps {
@@ -13,7 +14,8 @@ export const AdsterraBannerTestPreview: React.FC<AdsterraBannerTestPreviewProps>
   placement,
   className = '',
 }) => {
-  const spec = ADSTERRA_PUBLISHER_CODES.banners[size];
+  const { publisherConfig } = useAdsterra();
+  const spec = publisherConfig.banners[size];
   const isCompactMobile = size === '320x50';
   const isMediumBanner = size === '468x60';
   const isMediumRect = size === '300x250';

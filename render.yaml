@@ -25,6 +25,8 @@ services:
         sync: false
       - key: ADMIN_PASSCODE
         sync: false
+      - key: ADSTERRA_PUBLISHER_CODES
+        sync: false
       - key: ADSTERRA_NATIVE_MODE
         sync: false
       - key: ADSTERRA_NATIVE_ENABLED

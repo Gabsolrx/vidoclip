@@ -9,12 +9,15 @@ import React, {
 } from 'react';
 import {
   ADSTERRA_ALLOWED_ROUTES,
+  ADSTERRA_BANNER_TOOL_ROUTES,
   ADSTERRA_BLOCKED_ROUTES,
   ADSTERRA_NATIVE_ROUTES,
   AdsterraBannerSize,
   AdsterraEnvDefaults,
   AdsterraMode,
+  AdsterraResolvedPublisherConfig,
   AdsterraServerSettings,
+  buildResolvedPublisherConfig,
   getAdsterraEnvDefaults,
   getConfiguredBannerSizes,
   hasBannerPublisherScript,
@@ -36,12 +39,13 @@ interface AdsterraContextValue {
   nativeMode: AdsterraMode;
   bannerMode: AdsterraMode;
   envDefaults: AdsterraEnvDefaults;
+  publisherConfig: AdsterraResolvedPublisherConfig;
   hasAdminOverrides: boolean;
   isSavingAdSettings: boolean;
   adSettingsUpdatedAt: string | null;
   nativeEnabled: boolean;
   bannerEnabled: boolean;
-  /** True only when real Native Banner publisher code is configured in ADSTERRA_PUBLISHER_CODES */
+  /** True only when real Native Banner publisher code is configured */
   nativeConfigured: boolean;
   /** True only when at least one real Standard Display Banner slot code is configured */
   bannerConfigured: boolean;
@@ -63,10 +67,11 @@ interface AdsterraContextValue {
   resetAdminOverrides: () => Promise<{ success: boolean; error?: string }>;
   isRouteAllowedForAds: (routeId: string) => boolean;
   isRouteAllowedForNative: (routeId: string) => boolean;
+  isRouteAllowedForBanner: (routeId: string) => boolean;
   /** Ensures at most one Native Banner mounts on any page simultaneously */
   acquireNativeSlot: (instanceId: string) => boolean;
   releaseNativeSlot: (instanceId: string) => void;
-  /** Ensures at most one footer/bottom Standard Display Banner mounts simultaneously */
+  /** Ensures at most one Standard Display Banner mounts simultaneously */
   acquireBannerSlot: (instanceId: string) => boolean;
   releaseBannerSlot: (instanceId: string) => void;
   /** Prevents duplicate script tag injections across React navigation */
@@ -110,6 +115,15 @@ export const AdsterraProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const activeNativeInstanceRef = useRef<string | null>(null);
   const activeBannerInstanceRef = useRef<string | null>(null);
 
+  const publisherConfig = useMemo<AdsterraResolvedPublisherConfig>(
+    () =>
+      buildResolvedPublisherConfig(
+        serverSettings?.publisherCodes,
+        serverSettings?.publisherCodesSource === 'backend_env'
+      ),
+    [serverSettings?.publisherCodes, serverSettings?.publisherCodesSource]
+  );
+
   const hasAdminOverrides = Boolean(serverSettings?.overridden);
   const nativeMode: AdsterraMode = serverSettings
     ? normalizeAdsterraMode(serverSettings.nativeMode)
@@ -125,8 +139,14 @@ export const AdsterraProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     : envDefaults.bannerEnabled;
   const adSettingsUpdatedAt = serverSettings?.updatedAt || null;
 
-  const nativeCodePresent = useMemo(() => hasNativePublisherScript(), []);
-  const configuredBannerSizes = useMemo(() => getConfiguredBannerSizes(), []);
+  const nativeCodePresent = useMemo(
+    () => hasNativePublisherScript(publisherConfig),
+    [publisherConfig]
+  );
+  const configuredBannerSizes = useMemo(
+    () => getConfiguredBannerSizes(publisherConfig),
+    [publisherConfig]
+  );
   const bannerCodePresent = configuredBannerSizes.length > 0;
 
   const nativeConfigured = nativeCodePresent;
@@ -141,6 +161,12 @@ export const AdsterraProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       overridden:
         typeof settings.overridden === 'boolean' ? settings.overridden : prev?.overridden ?? false,
       updatedAt: settings.updatedAt !== undefined ? settings.updatedAt : prev?.updatedAt ?? null,
+      publisherCodes:
+        settings.publisherCodes !== undefined ? settings.publisherCodes : prev?.publisherCodes,
+      publisherCodesSource:
+        settings.publisherCodesSource !== undefined
+          ? settings.publisherCodesSource
+          : prev?.publisherCodesSource,
     }));
   }, []);
 
@@ -157,7 +183,7 @@ export const AdsterraProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           setServerSettings(null);
         }
       } catch {
-        // Fall back safely to Vite env defaults (TEST mode & disabled if unset)
+        // Fall back safely to resolved defaults
       }
     },
     [applyServerAdSettings]
@@ -200,8 +226,8 @@ export const AdsterraProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, [refreshAdSettings]);
 
   const isBannerSizeConfigured = useCallback(
-    (size: AdsterraBannerSize) => hasBannerPublisherScript(size),
-    []
+    (size: AdsterraBannerSize) => hasBannerPublisherScript(size, publisherConfig),
+    [publisherConfig]
   );
 
   const reportSlotBlocked = useCallback((slotId: string, blocked: boolean) => {
@@ -293,6 +319,11 @@ export const AdsterraProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return ADSTERRA_NATIVE_ROUTES.has(routeId);
   }, []);
 
+  const isRouteAllowedForBanner = useCallback((routeId: string) => {
+    if (ADSTERRA_BLOCKED_ROUTES.has(routeId)) return false;
+    return ADSTERRA_BANNER_TOOL_ROUTES.has(routeId);
+  }, []);
+
   const acquireNativeSlot = useCallback((instanceId: string) => {
     if (activeNativeInstanceRef.current === null || activeNativeInstanceRef.current === instanceId) {
       activeNativeInstanceRef.current = instanceId;
@@ -325,6 +356,14 @@ export const AdsterraProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const existing = injectedScriptsRef.current.get(scriptKey);
     if (existing && existing !== scriptEl && existing.parentNode) {
       existing.parentNode.removeChild(existing);
+    }
+    // Enforce zero duplicate scripts sharing the same src in the document
+    if (typeof document !== 'undefined' && scriptEl.src) {
+      document.querySelectorAll<HTMLScriptElement>('script[data-adsterra-slot]').forEach((node) => {
+        if (node !== scriptEl && node.src === scriptEl.src && node.parentNode) {
+          node.parentNode.removeChild(node);
+        }
+      });
     }
     injectedScriptsRef.current.set(scriptKey, scriptEl);
   }, []);
@@ -378,6 +417,7 @@ export const AdsterraProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       nativeMode,
       bannerMode,
       envDefaults,
+      publisherConfig,
       hasAdminOverrides,
       isSavingAdSettings,
       adSettingsUpdatedAt,
@@ -401,6 +441,7 @@ export const AdsterraProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       resetAdminOverrides,
       isRouteAllowedForAds,
       isRouteAllowedForNative,
+      isRouteAllowedForBanner,
       acquireNativeSlot,
       releaseNativeSlot,
       acquireBannerSlot,
@@ -414,6 +455,7 @@ export const AdsterraProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       nativeMode,
       bannerMode,
       envDefaults,
+      publisherConfig,
       hasAdminOverrides,
       isSavingAdSettings,
       adSettingsUpdatedAt,
@@ -437,6 +479,7 @@ export const AdsterraProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       resetAdminOverrides,
       isRouteAllowedForAds,
       isRouteAllowedForNative,
+      isRouteAllowedForBanner,
       acquireNativeSlot,
       releaseNativeSlot,
       acquireBannerSlot,

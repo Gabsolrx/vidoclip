@@ -12,6 +12,7 @@ export const AdsterraManager: React.FC = () => {
   const {
     isRouteAllowedForAds,
     isRouteAllowedForNative,
+    isRouteAllowedForBanner,
     cleanupLiveScriptsByPrefix,
     cleanupAllLiveScripts,
   } = useAdsterra();
@@ -24,11 +25,15 @@ export const AdsterraManager: React.FC = () => {
     if (!isRouteAllowedForNative(activeTool)) {
       cleanupLiveScriptsByPrefix('native:');
     }
+    if (!isRouteAllowedForBanner(activeTool)) {
+      cleanupLiveScriptsByPrefix('banner:');
+    }
   }, [
     activeTool,
     user,
     isRouteAllowedForAds,
     isRouteAllowedForNative,
+    isRouteAllowedForBanner,
     cleanupLiveScriptsByPrefix,
     cleanupAllLiveScripts,
   ]);

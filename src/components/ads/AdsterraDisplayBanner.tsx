@@ -1,6 +1,5 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
-  ADSTERRA_PUBLISHER_CODES,
   AdsterraBannerSize,
   AdsterraResponsiveVariant,
   resolveBannerSizeForViewport,
@@ -19,19 +18,24 @@ interface AdsterraDisplayBannerProps {
 }
 
 export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
-  size = 'responsive',
-  placement = 'site-footer-banner',
+  size = '300x250',
+  placement = 'tools-bottom-banner',
   label = 'Advertisement',
   isAdminPreview = false,
   className = '',
 }) => {
-  const instanceId = useId();
+  const rawInstanceId = useId();
+  const cleanInstanceId = rawInstanceId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const wrapperContainerId = `adsterra-banner-wrap-${placement}-${cleanInstanceId}`;
+  const slotMountId = `adsterra-banner-slot-${placement}-${cleanInstanceId}`;
+
   const { activeTool } = useApp();
   const {
     bannerMode,
     bannerEnabled,
+    publisherConfig,
     isBannerSizeConfigured,
-    isRouteAllowedForAds,
+    isRouteAllowedForBanner,
     acquireBannerSlot,
     releaseBannerSlot,
     registerInjectedScript,
@@ -41,15 +45,16 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
 
   const [resolvedSize, setResolvedSize] = useState<AdsterraBannerSize>(() => {
     if (size !== 'responsive') return size;
-    if (typeof window === 'undefined') return '728x90';
-    return resolveBannerSizeForViewport(window.innerWidth);
+    if (typeof window === 'undefined') return '300x250';
+    return resolveBannerSizeForViewport(window.innerWidth, publisherConfig);
   });
 
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const injectedSignatureRef = useRef<string | null>(null);
   const [hasSlotOwnership, setHasSlotOwnership] = useState(true);
   const [isBlockedOrFailed, setIsBlockedOrFailed] = useState(false);
 
-  const routePermitted = isAdminPreview || isRouteAllowedForAds(activeTool);
+  const routePermitted = isAdminPreview || isRouteAllowedForBanner(activeTool);
 
   // Enforce max 1 Standard Display Banner in public page areas simultaneously (prevents duplicates & window.atOptions collisions)
   useEffect(() => {
@@ -58,14 +63,13 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
       return;
     }
     if (!routePermitted || !bannerEnabled) return;
-    const acquired = acquireBannerSlot(instanceId);
+    const acquired = acquireBannerSlot(rawInstanceId);
     setHasSlotOwnership(acquired);
     return () => {
-      releaseBannerSlot(instanceId);
+      releaseBannerSlot(rawInstanceId);
     };
-  }, [isAdminPreview, routePermitted, bannerEnabled, instanceId, acquireBannerSlot, releaseBannerSlot]);
+  }, [isAdminPreview, routePermitted, bannerEnabled, rawInstanceId, acquireBannerSlot, releaseBannerSlot]);
 
-  // Sync responsive dimension cleanly when viewport crosses desktop/tablet/mobile thresholds
   useEffect(() => {
     if (size !== 'responsive') {
       setResolvedSize(size);
@@ -73,19 +77,20 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
     }
 
     const updateSize = () => {
-      const next = resolveBannerSizeForViewport(window.innerWidth);
+      const next = resolveBannerSizeForViewport(window.innerWidth, publisherConfig);
       setResolvedSize((prev) => (prev === next ? prev : next));
     };
 
     updateSize();
     window.addEventListener('resize', updateSize, { passive: true });
     return () => window.removeEventListener('resize', updateSize);
-  }, [size]);
+  }, [size, publisherConfig]);
 
   const sizeConfigured = isBannerSizeConfigured(resolvedSize);
-  const spec = ADSTERRA_PUBLISHER_CODES.banners[resolvedSize];
+  const spec = publisherConfig.banners[resolvedSize];
+  const paramsJson = useMemo(() => JSON.stringify(spec.params || {}), [spec.params]);
 
-  // LIVE MODE script injection for active banner size
+  // LIVE MODE script injection (stable signature prevents repeated script injection across React renders)
   useEffect(() => {
     const slotKey = `banner:${placement}:${resolvedSize}`;
     setIsBlockedOrFailed(false);
@@ -97,6 +102,7 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
       !routePermitted ||
       !hasSlotOwnership
     ) {
+      injectedSignatureRef.current = null;
       unregisterInjectedScript(slotKey);
       if (mountRef.current) {
         mountRef.current.innerHTML = '';
@@ -105,14 +111,29 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
     }
 
     const hostEl = mountRef.current;
-    if (!hostEl) return;
+    if (!hostEl || !spec.key || !spec.invokeSrc) return;
+
+    const signature = `${slotKey}|${spec.key}|${spec.invokeSrc}|${spec.width}x${spec.height}|${spec.format}|${paramsJson}`;
+    if (
+      injectedSignatureRef.current === signature &&
+      hostEl.querySelector(`script[data-adsterra-slot="${slotKey}"]`)
+    ) {
+      return;
+    }
+
+    // Clear any stray scripts sharing the same invokeSrc so duplicate scripts cannot occur
+    document.querySelectorAll<HTMLScriptElement>('script[data-adsterra-slot]').forEach((node) => {
+      if (node.src === spec.invokeSrc && node.parentNode) {
+        node.parentNode.removeChild(node);
+      }
+    });
 
     hostEl.innerHTML = '';
 
-    // Set exact Adsterra atOptions configuration without distorting parameters
+    // Exact Adsterra Standard Banner configuration
     window.atOptions = {
       key: spec.key,
-      format: 'iframe',
+      format: spec.format || 'iframe',
       height: spec.height,
       width: spec.width,
       params: spec.params || {},
@@ -139,13 +160,15 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
         setIsBlockedOrFailed(true);
         reportSlotBlocked(slotKey, true);
       }
-    }, 4500);
+    }, 6500);
 
     hostEl.appendChild(script);
     registerInjectedScript(slotKey, script);
+    injectedSignatureRef.current = signature;
 
     return () => {
       window.clearTimeout(blockerCheckTimer);
+      injectedSignatureRef.current = null;
       unregisterInjectedScript(slotKey);
       if (hostEl) {
         hostEl.innerHTML = '';
@@ -162,8 +185,9 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
     spec.key,
     spec.height,
     spec.width,
-    spec.params,
+    spec.format,
     spec.invokeSrc,
+    paramsJson,
     registerInjectedScript,
     unregisterInjectedScript,
     reportSlotBlocked,
@@ -173,7 +197,6 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
     return null;
   }
 
-  // TEST MODE: never load Adsterra publisher scripts
   if (bannerMode === 'TEST') {
     return (
       <AdsterraBannerTestPreview
@@ -184,42 +207,17 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
     );
   }
 
-  // LIVE MODE: if publisher script for this size is not configured
   if (!sizeConfigured) {
-    if (!isAdminPreview) {
-      return null;
-    }
-    return (
-      <AdsterraAdContainer
-        mode="LIVE"
-        placement={placement}
-        formatLabel={`Standard Banner (${spec.label})`}
-        dimensionsLabel={`${spec.width} × ${spec.height} px · Code Pending`}
-        minHeightPx={spec.height}
-        liveLabel={label}
-        className={className}
-      >
-        <div className="text-center space-y-1 py-2">
-          <p className="text-xs font-semibold text-amber-300">
-            LIVE Mode Active — Standard Banner ({resolvedSize}) Publisher Code Pending
-          </p>
-          <p className="text-[11px] text-slate-400">
-            Insert your <code className="font-mono text-cyan-300">{resolvedSize}</code> parameters at{' '}
-            <code className="font-mono text-cyan-300">[STANDARD BANNER ADSTERRA PUBLISHER CODE]</code> inside{' '}
-            <code className="font-mono text-cyan-300">src/config/adsterra.ts</code>.
-          </p>
-        </div>
-      </AdsterraAdContainer>
-    );
+    return null;
   }
 
-  // LIVE MODE: graceful collapse if blocked on public pages
   if (isBlockedOrFailed && !isAdminPreview) {
     return null;
   }
 
   return (
     <AdsterraAdContainer
+      containerId={wrapperContainerId}
       mode="LIVE"
       placement={placement}
       formatLabel={`Standard Banner (${spec.label})`}
@@ -235,6 +233,7 @@ export const AdsterraDisplayBanner: React.FC<AdsterraDisplayBannerProps> = ({
       ) : (
         <div className="w-full overflow-x-auto flex justify-center">
           <div
+            id={slotMountId}
             ref={mountRef}
             style={{
               width: `${spec.width}px`,

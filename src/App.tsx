@@ -161,14 +161,13 @@ const MainRouter: React.FC = () => {
         )}
       </main>
 
-      {!isProtectedWithoutAuth && activeTool !== 'auth' && activeTool !== 'login' && (
+      {!isProtectedWithoutAuth && TOOL_PAGE_IDS.has(activeTool) && (
         <AdsterraPlacement
           type="banner"
-          placement="site-footer-banner"
-          size="responsive"
+          placement="tools-bottom-banner"
+          size="300x250"
           label="Advertisement"
-          className="max-w-7xl mx-auto w-full px-4 sm:px-6 lg:px-8"
-          adClassName="mt-6"
+          className="max-w-7xl mx-auto w-full px-4 sm:px-6 lg:px-8 pb-8"
         />
       )}
 

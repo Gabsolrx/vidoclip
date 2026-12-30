@@ -47,7 +47,7 @@ class AdsterraRenderErrorBoundary extends React.Component<
 export const AdsterraPlacement: React.FC<AdsterraPlacementProps> = ({
   type,
   placement,
-  size = 'responsive',
+  size = '300x250',
   label,
   isAdminPreview = false,
   className = '',
@@ -57,15 +57,15 @@ export const AdsterraPlacement: React.FC<AdsterraPlacementProps> = ({
   const {
     nativeEnabled,
     bannerEnabled,
-    isRouteAllowedForAds,
     isRouteAllowedForNative,
+    isRouteAllowedForBanner,
   } = useAdsterra();
 
   if (!isAdminPreview) {
     if (type === 'native' && (!nativeEnabled || !isRouteAllowedForNative(activeTool))) {
       return null;
     }
-    if (type === 'banner' && (!bannerEnabled || !isRouteAllowedForAds(activeTool))) {
+    if (type === 'banner' && (!bannerEnabled || !isRouteAllowedForBanner(activeTool))) {
       return null;
     }
   }

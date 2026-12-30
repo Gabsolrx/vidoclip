@@ -2,7 +2,6 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAdsterra } from '../../context/AdsterraContext';
 import {
-  ADSTERRA_PUBLISHER_CODES,
   AdsterraBannerSize,
   AdsterraServerSettings,
 } from '../../config/adsterra';
@@ -240,6 +239,7 @@ export const AdminDashboard: React.FC = () => {
     bannerEnabled: adBannerEnabled,
     nativeConfigured: adNativeConfigured,
     bannerConfigured: adBannerConfigured,
+    publisherConfig,
     isBannerSizeConfigured,
     applyServerAdSettings,
     setNativeMode,
@@ -263,7 +263,7 @@ export const AdminDashboard: React.FC = () => {
   const [isEnvAdminUsernameLocked, setIsEnvAdminUsernameLocked] = useState(false);
   const [isEnvAdminPasscodeLocked, setIsEnvAdminPasscodeLocked] = useState(false);
   const [activeTab, setActiveTab] = useState<'overview' | 'users' | 'activity' | 'database' | 'settings'>('overview');
-  const [adPreviewBannerSize, setAdPreviewBannerSize] = useState<AdsterraBannerSize>('728x90');
+  const [adPreviewBannerSize, setAdPreviewBannerSize] = useState<AdsterraBannerSize>('300x250');
   const [data, setData] = useState<AdminDashboardResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isConnectingSchema, setIsConnectingSchema] = useState(false);
@@ -2514,7 +2514,7 @@ export const AdminDashboard: React.FC = () => {
                               addToast(
                                 'warning',
                                 'Native LIVE MODE saved (Code Pending)',
-                                'Insert your real Native Banner script at [NATIVE BANNER ADSTERRA PUBLISHER CODE] in src/config/adsterra.ts.'
+                                'Set ADSTERRA_PUBLISHER_CODES on Render or VITE_ADSTERRA_PUBLISHER_CODES on Vercel.'
                               );
                             } else {
                               addToast('success', 'Native Banner LIVE MODE active', 'Configured Native Banner script is now active.');
@@ -2570,7 +2570,7 @@ export const AdminDashboard: React.FC = () => {
                         <div>
                           <h3 className="text-xs font-bold text-white">Standard Display Banner Ads</h3>
                           <p className="text-[11px] text-slate-400">
-                            Responsive showcase positioned above the website footer
+                            300×250 banner below workspace &amp; recent jobs on tool pages
                           </p>
                         </div>
                         <div className="flex items-center gap-2">
@@ -2625,10 +2625,10 @@ export const AdminDashboard: React.FC = () => {
                               addToast(
                                 'warning',
                                 'Banner LIVE MODE saved (Code Pending)',
-                                'Insert your real Standard Banner script at [STANDARD BANNER ADSTERRA PUBLISHER CODE] in src/config/adsterra.ts.'
+                                'Set ADSTERRA_PUBLISHER_CODES on Render or VITE_ADSTERRA_PUBLISHER_CODES on Vercel.'
                               );
                             } else {
-                              addToast('success', 'Standard Banner LIVE MODE active', 'Configured display banner slots are now active.');
+                              addToast('success', 'Standard Banner LIVE MODE active', 'Configured 300×250 display banner slot is now active.');
                             }
                           }}
                           className={`py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
@@ -2720,8 +2720,8 @@ export const AdminDashboard: React.FC = () => {
                               Below Recent Projects &amp; Jobs on all tool pages &amp; Home dashboard
                             </td>
                           </tr>
-                          {(Object.keys(ADSTERRA_PUBLISHER_CODES.banners) as AdsterraBannerSize[]).map((sizeKey) => {
-                            const spec = ADSTERRA_PUBLISHER_CODES.banners[sizeKey];
+                          {(Object.keys(publisherConfig.banners) as AdsterraBannerSize[]).map((sizeKey) => {
+                            const spec = publisherConfig.banners[sizeKey];
                             const ready = isBannerSizeConfigured(sizeKey);
                             return (
                               <tr key={sizeKey}>
@@ -2760,7 +2760,7 @@ export const AdminDashboard: React.FC = () => {
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5 bg-[#080B16] p-1 rounded-lg border border-slate-800">
-                        {(['728x90', '468x60', '320x50', '300x250'] as AdsterraBannerSize[]).map((sz) => (
+                        {(['300x250', '728x90', '468x60', '320x50'] as AdsterraBannerSize[]).map((sz) => (
                           <button
                             key={sz}
                             type="button"

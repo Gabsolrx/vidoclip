@@ -2,6 +2,7 @@ import React from 'react';
 import { AdsterraMode } from '../../config/adsterra';
 
 interface AdsterraAdContainerProps {
+  containerId?: string;
   mode: AdsterraMode;
   placement: string;
   formatLabel: string;
@@ -13,6 +14,7 @@ interface AdsterraAdContainerProps {
 }
 
 export const AdsterraAdContainer: React.FC<AdsterraAdContainerProps> = ({
+  containerId,
   mode,
   placement,
   formatLabel,
@@ -27,6 +29,7 @@ export const AdsterraAdContainer: React.FC<AdsterraAdContainerProps> = ({
 
   return (
     <aside
+      id={containerId}
       aria-label={`${headerText} — ${formatLabel}`}
       data-adsterra-container={placement}
       data-adsterra-mode={mode}

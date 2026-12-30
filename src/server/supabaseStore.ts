@@ -1623,6 +1623,96 @@ function parseBackendStrictBoolean(raw: unknown): boolean {
   return raw.trim().toLowerCase() === 'true';
 }
 
+export interface BackendAdPublisherCodes {
+  nativeBanner: {
+    invokeSrc: string;
+    containerId: string;
+  } | null;
+  standardBanner: {
+    key: string;
+    invokeSrc: string;
+    width: number;
+    height: number;
+    format: string;
+    params: Record<string, unknown>;
+  } | null;
+}
+
+function isValidAdHttpsUrl(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  return trimmed.startsWith('https://') || trimmed.startsWith('//');
+}
+
+export function getBackendAdPublisherCodes(): {
+  hasEnvVar: boolean;
+  codes: BackendAdPublisherCodes | null;
+} {
+  const raw = readEnvInsensitive(['ADSTERRA_PUBLISHER_CODES']);
+  if (!raw) {
+    return { hasEnvVar: false, codes: null };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') {
+      return { hasEnvVar: true, codes: { nativeBanner: null, standardBanner: null } };
+    }
+    const rawNative =
+      parsed.nativeBanner && typeof parsed.nativeBanner === 'object'
+        ? (parsed.nativeBanner as Record<string, unknown>)
+        : null;
+    const rawStd =
+      parsed.standardBanner && typeof parsed.standardBanner === 'object'
+        ? (parsed.standardBanner as Record<string, unknown>)
+        : null;
+
+    const nativeBanner =
+      rawNative &&
+      isValidAdHttpsUrl(rawNative.invokeSrc) &&
+      typeof rawNative.containerId === 'string' &&
+      rawNative.containerId.trim().length > 0
+        ? {
+            invokeSrc: rawNative.invokeSrc.trim(),
+            containerId: rawNative.containerId.trim(),
+          }
+        : null;
+
+    const stdWidth = rawStd && Number.isFinite(Number(rawStd.width)) ? Math.round(Number(rawStd.width)) : 300;
+    const stdHeight = rawStd && Number.isFinite(Number(rawStd.height)) ? Math.round(Number(rawStd.height)) : 250;
+    const standardBanner =
+      rawStd &&
+      typeof rawStd.key === 'string' &&
+      rawStd.key.trim().length > 0 &&
+      isValidAdHttpsUrl(rawStd.invokeSrc)
+        ? {
+            key: rawStd.key.trim(),
+            invokeSrc: rawStd.invokeSrc.trim(),
+            width: stdWidth > 0 ? stdWidth : 300,
+            height: stdHeight > 0 ? stdHeight : 250,
+            format: typeof rawStd.format === 'string' && rawStd.format.trim() ? rawStd.format.trim() : 'iframe',
+            params:
+              rawStd.params && typeof rawStd.params === 'object' && !Array.isArray(rawStd.params)
+                ? (rawStd.params as Record<string, unknown>)
+                : {},
+          }
+        : null;
+
+    return {
+      hasEnvVar: true,
+      codes: {
+        nativeBanner,
+        standardBanner,
+      },
+    };
+  } catch (err) {
+    console.warn(
+      '[Adsterra Config] Failed to parse ADSTERRA_PUBLISHER_CODES JSON:',
+      err instanceof Error ? err.message : String(err)
+    );
+    return { hasEnvVar: true, codes: { nativeBanner: null, standardBanner: null } };
+  }
+}
+
 export function getBackendAdEnvDefaults(): {
   nativeMode: 'TEST' | 'LIVE';
   nativeEnabled: boolean;
@@ -1634,15 +1724,20 @@ export function getBackendAdEnvDefaults(): {
   const rawNativeEnabled = readEnvInsensitive(['ADSTERRA_NATIVE_ENABLED']);
   const rawBannerMode = readEnvInsensitive(['ADSTERRA_BANNER_MODE']);
   const rawBannerEnabled = readEnvInsensitive(['ADSTERRA_BANNER_ENABLED']);
+  const pub = getBackendAdPublisherCodes();
   const hasAnyBackendAdEnv = Boolean(
-    rawNativeMode || rawNativeEnabled || rawBannerMode || rawBannerEnabled
+    rawNativeMode || rawNativeEnabled || rawBannerMode || rawBannerEnabled || pub.hasEnvVar
   );
 
+  // When ADSTERRA_PUBLISHER_CODES is set on Render without explicit TEST/false overrides, activate LIVE configured formats
+  const defaultNativeLive = pub.hasEnvVar ? Boolean(pub.codes?.nativeBanner) : true;
+  const defaultBannerLive = pub.hasEnvVar ? Boolean(pub.codes?.standardBanner) : true;
+
   return {
-    nativeMode: parseBackendAdMode(rawNativeMode),
-    nativeEnabled: parseBackendStrictBoolean(rawNativeEnabled),
-    bannerMode: parseBackendAdMode(rawBannerMode),
-    bannerEnabled: parseBackendStrictBoolean(rawBannerEnabled),
+    nativeMode: rawNativeMode ? parseBackendAdMode(rawNativeMode) : defaultNativeLive ? 'LIVE' : 'TEST',
+    nativeEnabled: rawNativeEnabled ? parseBackendStrictBoolean(rawNativeEnabled) : defaultNativeLive,
+    bannerMode: rawBannerMode ? parseBackendAdMode(rawBannerMode) : defaultBannerLive ? 'LIVE' : 'TEST',
+    bannerEnabled: rawBannerEnabled ? parseBackendStrictBoolean(rawBannerEnabled) : defaultBannerLive,
     hasAnyBackendAdEnv,
   };
 }
@@ -1966,6 +2061,8 @@ export function getPublicPlatformConfigSummary(): {
     nativeEnabled: boolean;
     bannerMode: 'TEST' | 'LIVE';
     bannerEnabled: boolean;
+    publisherCodes?: BackendAdPublisherCodes | null;
+    publisherCodesSource?: 'backend_env' | 'default';
   };
   isDatabaseConnected: boolean;
   supabaseConnected: boolean;
@@ -1974,8 +2071,9 @@ export function getPublicPlatformConfigSummary(): {
   const sb = getSupabaseStatusSummary();
   const isDb = Boolean(storeCache.isDatabaseConnected || storeCache.schemaConnectedAt || sb.configured);
   const envDefaults = getBackendAdEnvDefaults();
+  const pub = getBackendAdPublisherCodes();
   const ad = getPlatformAdSettings();
-  const shouldExposeBackendAdvertising = envDefaults.hasAnyBackendAdEnv || ad.overridden;
+  const shouldExposeBackendAdvertising = envDefaults.hasAnyBackendAdEnv || ad.overridden || pub.hasEnvVar;
 
   return {
     limits: getPlatformLimits(),
@@ -1986,6 +2084,12 @@ export function getPublicPlatformConfigSummary(): {
             nativeEnabled: ad.nativeEnabled,
             bannerMode: ad.bannerMode,
             bannerEnabled: ad.bannerEnabled,
+            ...(pub.hasEnvVar
+              ? {
+                  publisherCodes: pub.codes,
+                  publisherCodesSource: 'backend_env' as const,
+                }
+              : {}),
           },
         }
       : {}),
