@@ -148,18 +148,6 @@ export const AI_MODEL_CATALOG: AiModelInfo[] = [
     description: 'Separate open-source rembg background remover supporting portraits, products, and objects.',
   },
   {
-    id: 'briaai/RMBG-2.0',
-    label: 'BRIA RMBG-2.0 (Ultra Hair & Edge Precision)',
-    task: 'image-segmentation',
-    license: 'BRIA Non-Commercial',
-    commercialUse: false,
-    commercialNote: 'Non-commercial open access (BRIA commercial license required for commercial use)',
-    freeTierAvailable: true,
-    providerType: 'free-space',
-    providers: ['HF Space (Free)', 'fal-ai'],
-    description: 'State-of-the-art matting for hair, fur, translucent glass, and studio portraits.',
-  },
-  {
     id: 'briaai/RMBG-1.4',
     label: 'BRIA RMBG-1.4 (Dedicated Fast Matting)',
     task: 'image-segmentation',
@@ -1533,7 +1521,7 @@ export async function editImageWithHuggingFace(params: ImageEditParams): Promise
 }
 
 // ============================================================================
-// 4. AI BACKGROUND REMOVER & REPLACEMENT (briaai/RMBG-2.0 & briaai/RMBG-1.4)
+// 4. AI BACKGROUND REMOVER & REPLACEMENT (rembg & briaai/RMBG-1.4)
 // ============================================================================
 async function callGradioBgSpace(
   spaceHost: string,
@@ -1705,72 +1693,7 @@ export async function removeOpenSourceImageBackground(
     }
   }
 
-  // 3. Optional fal-ai RMBG-2.0 via HF Inference Provider (only when authorized with HF_TOKEN)
-  if (allowPaidProviders && hfToken && preferredModel === 'briaai/RMBG-2.0') {
-    try {
-      const resp = await fetch('https://router.huggingface.co/fal-ai/bria/background/remove', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${hfToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ image_url: `data:image/png;base64,${pngInput.toString('base64')}` }),
-        signal: AbortSignal.timeout(40000),
-      });
-      if (resp.ok) {
-        const j: any = await resp.json().catch(() => null);
-        const outUrl = j?.image?.url || j?.url;
-        if (outUrl) {
-          const r2 = await fetch(outUrl, { signal: AbortSignal.timeout(25000) });
-          if (r2.ok) {
-            const rawOut = Buffer.from(await r2.arrayBuffer());
-            const pngOut = await convertImageBufferToPng(rawOut, '.png', { width: origW, height: origH });
-            return {
-              dataUrl: `data:image/png;base64,${pngOut.buffer.toString('base64')}`,
-              mimeType: 'image/png',
-              width: origW,
-              height: origH,
-              model: 'briaai/RMBG-2.0',
-              provider: 'HuggingFace Provider (fal-ai)',
-              license: 'BRIA Non-Commercial',
-              commercialUse: false,
-            };
-          }
-        }
-      }
-    } catch (err) {
-      errors.push(classifyProviderError(err, 'briaai/RMBG-2.0').message);
-    }
-  }
-
-  // 4. Try briaai/RMBG-2.0 Space when requested
-  if (preferredModel === 'briaai/RMBG-2.0') {
-    try {
-      const rawOut = await callGradioBgSpace(
-        'https://briaai-bria-rmbg-2-0.hf.space',
-        'image',
-        pngInput,
-        (c) => c?.[0]?.[1]?.url || c?.[0]?.url
-      );
-      if (rawOut) {
-        const pngOut = await convertImageBufferToPng(rawOut, '.webp', { width: origW, height: origH });
-        return {
-          dataUrl: `data:image/png;base64,${pngOut.buffer.toString('base64')}`,
-          mimeType: 'image/png',
-          width: origW,
-          height: origH,
-          model: 'briaai/RMBG-2.0',
-          provider: 'HF Space (Free)',
-          license: 'BRIA Non-Commercial',
-          commercialUse: false,
-        };
-      }
-    } catch (err) {
-      errors.push(classifyProviderError(err, 'briaai/RMBG-2.0').message);
-    }
-  }
-
-  // 5. Official BRIA RMBG-1.4 Dedicated Space (always fast & reliable)
+  // 3. Official BRIA RMBG-1.4 Dedicated Space (always fast & reliable)
   try {
     const rawOut = await callGradioBgSpace(
       'https://briaai-bria-rmbg-1-4.hf.space',

@@ -1,6 +1,11 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useApp } from '../../context/AppContext';
-import { saveMediaBlob, saveBlobToPhoneGallery } from '../../services/mediaStorage';
+import {
+  saveMediaBlob,
+  saveFileToPhoneGallery,
+  triggerReliableDownload,
+  dataUrlToBlobSync,
+} from '../../services/mediaStorage';
 import { apiFetch } from '../../config/api';
 
 type BackdropMode = 'transparent' | 'color' | 'gradient' | 'template' | 'image' | 'ai';
@@ -10,6 +15,7 @@ interface RemovedBgEntry {
   fileName: string;
   originalDataUrl: string;
   cutoutDataUrl: string;
+  cutoutServerUrl?: string;
   model: string;
   provider: string;
   license: string;
@@ -52,23 +58,12 @@ const BG_MODELS = [
     desc: 'Separate rembg matting service (uses REMBG_SERVICE_URL when configured, or open-source rembg workers).',
   },
   {
-    id: 'briaai/RMBG-2.0',
-    label: 'BRIA RMBG-2.0 (Ultra Precision)',
-    license: 'BRIA Non-Commercial',
-    desc: 'State-of-the-art hair & edge matting (auto-falls back to free RMBG-1.4 if Space quota is busy).',
-  },
-  {
     id: 'briaai/RMBG-1.4',
     label: 'BRIA RMBG-1.4 (Dedicated Fast)',
     license: 'BRIA Non-Commercial',
     desc: 'Fast dedicated segmentation worker with reliable alpha transparency.',
   },
 ];
-
-async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
-  const res = await fetch(dataUrl);
-  return await res.blob();
-}
 
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -161,6 +156,7 @@ export const BackgroundRemover: React.FC = () => {
   const [sourceDataUrl, setSourceDataUrl] = useState<string | null>(null);
   const [sourceFileName, setSourceFileName] = useState<string>('image.png');
   const [cutoutDataUrl, setCutoutDataUrl] = useState<string | null>(null);
+  const [cutoutServerUrl, setCutoutServerUrl] = useState<string | null>(null);
   const [cutoutMeta, setCutoutMeta] = useState<{
     model: string;
     provider: string;
@@ -170,7 +166,7 @@ export const BackgroundRemover: React.FC = () => {
   } | null>(null);
   const [renderedPreviewUrl, setRenderedPreviewUrl] = useState<string | null>(null);
 
-  const [selectedModel, setSelectedModel] = useState<string>('briaai/RMBG-2.0');
+  const [selectedModel, setSelectedModel] = useState<string>('rembg/isnet-general-use');
   const [allowPaidProviders, setAllowPaidProviders] = useState(false);
   const [hfTokenConfigured, setHfTokenConfigured] = useState(false);
 
@@ -192,7 +188,6 @@ export const BackgroundRemover: React.FC = () => {
   const [isRemoving, setIsRemoving] = useState(false);
   const [progress, setProgress] = useState(0);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<'side-by-side' | 'slider'>('side-by-side');
   const [comparePosition, setComparePosition] = useState(50);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -300,6 +295,7 @@ export const BackgroundRemover: React.FC = () => {
         setSourceDataUrl(reader.result);
         setSourceFileName(file.name);
         setCutoutDataUrl(null);
+        setCutoutServerUrl(null);
         setCutoutMeta(null);
         setRenderedPreviewUrl(null);
         setErrorBanner(null);
@@ -378,6 +374,7 @@ export const BackgroundRemover: React.FC = () => {
     setErrorBanner(null);
     setProgress(15);
     setCutoutDataUrl(null);
+    setCutoutServerUrl(null);
     setRenderedPreviewUrl(null);
 
     const timer = window.setInterval(() => {
@@ -406,22 +403,24 @@ export const BackgroundRemover: React.FC = () => {
       }
 
       const transparentDataUrl: string = payload.dataUrl;
+      const serverOutputUrl = typeof payload.outputUrl === 'string' ? payload.outputUrl : null;
       const meta = {
         model: payload.model || selectedModel,
-        provider: payload.provider || 'HF Space',
-        license: payload.license || 'BRIA Non-Commercial',
+        provider: payload.provider || 'Open-Source Matting',
+        license: payload.license || 'MIT / Open Weights',
         width: Number(payload.width) || 1024,
         height: Number(payload.height) || 1024,
       };
       setProgress(100);
       setCutoutDataUrl(transparentDataUrl);
+      setCutoutServerUrl(serverOutputUrl);
       setCutoutMeta(meta);
       setRenderedPreviewUrl(transparentDataUrl);
       setComparePosition(50);
 
       const baseSlug = sourceFileName.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
       const outputName = `${baseSlug || 'cutout'}_no_bg.png`;
-      const blob = await dataUrlToBlob(transparentDataUrl);
+      const blob = dataUrlToBlobSync(transparentDataUrl, 'image/png');
       const jobId = payload.jobId || `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
       await saveMediaBlob(jobId, blob, {
@@ -439,7 +438,7 @@ export const BackgroundRemover: React.FC = () => {
         processedSize: blob.size,
         mimeType: 'image/png',
         status: 'completed',
-        downloadUrl: transparentDataUrl,
+        downloadUrl: serverOutputUrl || transparentDataUrl,
         thumbnail: transparentDataUrl,
       });
 
@@ -448,6 +447,7 @@ export const BackgroundRemover: React.FC = () => {
         fileName: outputName,
         originalDataUrl: sourceDataUrl,
         cutoutDataUrl: transparentDataUrl,
+        cutoutServerUrl: serverOutputUrl || undefined,
         ...meta,
         timestamp: Date.now(),
       };
@@ -464,34 +464,70 @@ export const BackgroundRemover: React.FC = () => {
     }
   };
 
-  const handleDownloadPng = () => {
+  const getExportDownloadDetails = () => {
     const activeUrl = renderedPreviewUrl || cutoutDataUrl;
-    if (!activeUrl) return;
+    if (!activeUrl) return null;
     const baseSlug = sourceFileName.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
     const suffix = backdropMode === 'transparent' ? 'no_bg' : 'custom_bg';
-    const a = document.createElement('a');
-    a.href = activeUrl;
-    a.download = `${baseSlug || 'vidoclip'}_${suffix}.png`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    addToast('success', 'PNG Downloaded', 'Retains full original image dimensions.');
+    const filename = `${baseSlug || 'vidoclip'}_${suffix}.png`;
+    const isUnmodifiedCutout =
+      backdropMode === 'transparent' && subjectScale === 100 && subjectOffsetX === 0 && subjectOffsetY === 0;
+    let blob: Blob | undefined;
+    try {
+      if (activeUrl.startsWith('data:')) {
+        blob = dataUrlToBlobSync(activeUrl, 'image/png');
+      }
+    } catch {
+      blob = undefined;
+    }
+    return {
+      activeUrl,
+      filename,
+      blob,
+      serverUrl: isUnmodifiedCutout ? cutoutServerUrl : undefined,
+    };
+  };
+
+  const handleDownloadPng = async () => {
+    const exportInfo = getExportDownloadDetails();
+    if (!exportInfo) return;
+    const ok = await triggerReliableDownload({
+      blob: exportInfo.blob,
+      dataUrl: exportInfo.activeUrl,
+      serverUrl: exportInfo.serverUrl,
+      filename: exportInfo.filename,
+      mimeType: 'image/png',
+    });
+    if (ok) {
+      addToast('success', 'PNG Downloaded', 'Retains full original image dimensions.');
+    } else {
+      addToast('error', 'Download Failed', 'Unable to prepare PNG download.');
+    }
   };
 
   const handleSaveToGallery = async () => {
-    const activeUrl = renderedPreviewUrl || cutoutDataUrl;
-    if (!activeUrl) return;
+    const exportInfo = getExportDownloadDetails();
+    if (!exportInfo) return;
     try {
-      const blob = await dataUrlToBlob(activeUrl);
-      const baseSlug = sourceFileName.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
-      const res = await saveBlobToPhoneGallery(blob, `${baseSlug || 'cutout'}_no_bg.png`, sourceFileName);
+      const res = await saveFileToPhoneGallery({
+        blob: exportInfo.blob,
+        dataUrl: exportInfo.activeUrl,
+        serverUrl: exportInfo.serverUrl,
+        filename: exportInfo.filename,
+        title: sourceFileName,
+      });
       addToast(
         'success',
         res === 'shared' ? 'Ready for Phone Gallery' : 'Saved to Downloads / Gallery',
         res === 'shared' ? 'Tap "Save Image" in the share menu.' : 'Saved directly to device Downloads.'
       );
-    } catch {
-      // ignore user cancel
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      addToast(
+        'error',
+        'Could Not Save to Gallery',
+        err instanceof Error ? err.message : 'Unable to save PNG to gallery.'
+      );
     }
   };
 
@@ -517,7 +553,7 @@ export const BackgroundRemover: React.FC = () => {
               Remove & Replace Image Backgrounds
             </h1>
             <p className="text-sm text-slate-300 max-w-2xl leading-relaxed">
-              Isolate portraits, products, animals, and objects with BRIA RMBG matting while retaining original dimensions. Export transparent PNGs or compose studio, nature, gradient, office, and AI-generated scenes.
+              Isolate portraits, products, animals, and objects with open-source AI matting while retaining original dimensions. Export transparent PNGs or compose studio, nature, gradient, office, and AI-generated scenes.
             </p>
           </div>
 
@@ -555,6 +591,7 @@ export const BackgroundRemover: React.FC = () => {
                     onClick={() => {
                       setSourceDataUrl(null);
                       setCutoutDataUrl(null);
+                      setCutoutServerUrl(null);
                       setCutoutMeta(null);
                       setRenderedPreviewUrl(null);
                       setErrorBanner(null);
@@ -654,7 +691,7 @@ export const BackgroundRemover: React.FC = () => {
                   className="mt-0.5 accent-cyan-400"
                 />
                 <span className="text-[10px] text-slate-400 leading-relaxed">
-                  <strong className="text-slate-200">Optional HF Inference Provider (fal-ai):</strong> Off by default. Uses free open-source BRIA Space workers unless enabled ({hfTokenConfigured ? 'HF_TOKEN Ready' : 'Requires HF_TOKEN'}).
+                  <strong className="text-slate-200">Optional HF Inference Provider (fal-ai):</strong> Off by default. Uses free open-source Space workers unless enabled ({hfTokenConfigured ? 'HF_TOKEN Ready' : 'Requires HF_TOKEN'}).
                 </span>
               </label>
 
@@ -881,35 +918,14 @@ export const BackgroundRemover: React.FC = () => {
                 <div className="flex items-center gap-2">
                   <span className={`w-2 h-2 rounded-full ${cutoutDataUrl ? 'bg-emerald-400' : 'bg-slate-600'}`} />
                   <span className="text-xs font-bold text-white">
-                    {cutoutMeta ? `${cutoutMeta.model} • ${cutoutMeta.width}×${cutoutMeta.height}px` : 'Cutout Preview Canvas'}
+                    {cutoutMeta ? `${cutoutMeta.model} • ${cutoutMeta.width}×${cutoutMeta.height}px` : 'Cutout Compare Canvas'}
                   </span>
                 </div>
 
                 {cutoutDataUrl && sourceDataUrl && (
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setViewMode('side-by-side')}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
-                        viewMode === 'side-by-side'
-                          ? 'bg-cyan-950/60 border-cyan-500/50 text-cyan-300'
-                          : 'bg-[#080B16] border-slate-700 text-slate-400'
-                      }`}
-                    >
-                      Side by Side
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setViewMode('slider')}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
-                        viewMode === 'slider'
-                          ? 'bg-cyan-950/60 border-cyan-500/50 text-cyan-300'
-                          : 'bg-[#080B16] border-slate-700 text-slate-400'
-                      }`}
-                    >
-                      Compare Slider
-                    </button>
-                  </div>
+                  <span className="text-[11px] font-semibold text-cyan-300">
+                    Compare Slider ({comparePosition}%)
+                  </span>
                 )}
               </div>
 
@@ -938,60 +954,58 @@ export const BackgroundRemover: React.FC = () => {
                     </div>
                   </div>
                 ) : renderedPreviewUrl && sourceDataUrl ? (
-                  viewMode === 'side-by-side' ? (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 w-full">
-                      <div className="space-y-1.5">
-                        <span className="text-[10px] font-bold uppercase text-slate-400">Original</span>
-                        <div className="rounded-2xl overflow-hidden border border-slate-800 bg-black aspect-square flex items-center justify-center">
-                          <img src={sourceDataUrl} alt="Original" className="w-full h-full object-contain" />
-                        </div>
-                      </div>
-                      <div className="space-y-1.5">
-                        <span className="text-[10px] font-bold uppercase text-cyan-400">
-                          {backdropMode === 'transparent' ? 'Transparent Cutout' : 'Composite Result'}
-                        </span>
-                        <div className="rounded-2xl overflow-hidden border border-cyan-500/40 aspect-square flex items-center justify-center [background-image:conic-gradient(#1e293b_90deg,#0f172a_90deg_180deg,#1e293b_180deg_270deg,#0f172a_270deg)] [background-size:24px_24px]">
-                          <img src={renderedPreviewUrl} alt="Processed cutout" className="w-full h-full object-contain" />
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="w-full space-y-3 flex flex-col items-center">
-                      <div className="relative w-full max-w-[540px] rounded-2xl overflow-hidden border border-slate-700 shadow-2xl [background-image:conic-gradient(#1e293b_90deg,#0f172a_90deg_180deg,#1e293b_180deg_270deg,#0f172a_270deg)] [background-size:24px_24px]">
+                  <div className="w-full space-y-3 flex flex-col items-center">
+                    <div
+                      onPointerDown={(e) => {
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        if (rect.width > 0) {
+                          const pct = Math.min(100, Math.max(0, Math.round(((e.clientX - rect.left) / rect.width) * 100)));
+                          setComparePosition(pct);
+                        }
+                      }}
+                      onPointerMove={(e) => {
+                        if (e.buttons !== 1) return;
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        if (rect.width > 0) {
+                          const pct = Math.min(100, Math.max(0, Math.round(((e.clientX - rect.left) / rect.width) * 100)));
+                          setComparePosition(pct);
+                        }
+                      }}
+                      className="relative w-full max-w-[540px] rounded-2xl overflow-hidden border border-slate-700 shadow-2xl touch-none select-none cursor-ew-resize [background-image:conic-gradient(#1e293b_90deg,#0f172a_90deg_180deg,#1e293b_180deg_270deg,#0f172a_270deg)] [background-size:24px_24px]"
+                    >
+                      <img
+                        src={renderedPreviewUrl}
+                        alt="Background removed result"
+                        className="w-full h-auto max-h-[480px] object-contain mx-auto block select-none pointer-events-none"
+                      />
+                      <div
+                        className="absolute inset-0 overflow-hidden pointer-events-none"
+                        style={{ clipPath: `inset(0 ${100 - comparePosition}% 0 0)` }}
+                      >
                         <img
-                          src={renderedPreviewUrl}
-                          alt="Background removed result"
-                          className="w-full h-auto max-h-[480px] object-contain mx-auto block select-none"
-                        />
-                        <div
-                          className="absolute inset-0 overflow-hidden pointer-events-none"
-                          style={{ clipPath: `inset(0 ${100 - comparePosition}% 0 0)` }}
-                        >
-                          <img
-                            src={sourceDataUrl}
-                            alt="Original source"
-                            className="w-full h-full object-contain bg-[#080B16]"
-                          />
-                        </div>
-                        <div
-                          className="absolute top-0 bottom-0 w-0.5 bg-cyan-400 shadow-[0_0_12px_rgba(34,211,238,0.8)] pointer-events-none"
-                          style={{ left: `${comparePosition}%` }}
+                          src={sourceDataUrl}
+                          alt="Original source"
+                          className="w-full h-full object-contain bg-[#080B16]"
                         />
                       </div>
-                      <div className="w-full max-w-[420px] flex items-center gap-3 text-[11px] text-slate-400">
-                        <span className="font-bold text-slate-300">Before</span>
-                        <input
-                          type="range"
-                          min={0}
-                          max={100}
-                          value={comparePosition}
-                          onChange={(e) => setComparePosition(Number(e.target.value))}
-                          className="flex-1 accent-cyan-400 cursor-pointer"
-                        />
-                        <span className="font-bold text-cyan-400">Cutout</span>
-                      </div>
+                      <div
+                        className="absolute top-0 bottom-0 w-0.5 bg-cyan-400 shadow-[0_0_12px_rgba(34,211,238,0.8)] pointer-events-none"
+                        style={{ left: `${comparePosition}%` }}
+                      />
                     </div>
-                  )
+                    <div className="w-full max-w-[420px] flex items-center gap-3 text-[11px] text-slate-400">
+                      <span className="font-bold text-slate-300">Before</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={comparePosition}
+                        onChange={(e) => setComparePosition(Number(e.target.value))}
+                        className="flex-1 accent-cyan-400 cursor-pointer"
+                      />
+                      <span className="font-bold text-cyan-400">Cutout</span>
+                    </div>
+                  </div>
                 ) : (
                   <div className="text-center space-y-3 max-w-md py-16">
                     <h3 className="font-bold text-white text-base">Upload Any Image to Remove Its Background</h3>
@@ -1079,6 +1093,7 @@ export const BackgroundRemover: React.FC = () => {
                         setSourceDataUrl(item.originalDataUrl);
                         setSourceFileName(item.fileName);
                         setCutoutDataUrl(item.cutoutDataUrl);
+                        setCutoutServerUrl(item.cutoutServerUrl || null);
                         setCutoutMeta({
                           model: item.model,
                           provider: item.provider,

@@ -1,4 +1,3 @@
-import JSZip from 'jszip';
 import { ImageEditorSettings } from '../types/media';
 
 export interface ProcessedImageResult {
@@ -233,6 +232,7 @@ export async function compressSingleImage(
   originalWidth: number;
   originalHeight: number;
   filename: string;
+  mimeType: string;
 }> {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -257,13 +257,13 @@ export async function compressSingleImage(
           height = Math.max(32, Math.round(height * ratio));
         }
 
-        // Determine effective output mimeType
+        // Determine initial effective output mimeType
         let targetMime: 'image/jpeg' | 'image/webp' | 'image/png' = 'image/webp';
         if (options.format === 'original') {
           if (file.type === 'image/jpeg' || file.type === 'image/jpg') {
             targetMime = 'image/jpeg';
           } else if (file.type === 'image/png') {
-            targetMime = options.quality < 0.9 ? 'image/webp' : 'image/png';
+            targetMime = options.quality < 0.9 || (options.targetSizeKB && options.targetSizeKB > 0) ? 'image/webp' : 'image/png';
           } else {
             targetMime = 'image/webp';
           }
@@ -271,7 +271,12 @@ export async function compressSingleImage(
           targetMime = options.format;
         }
 
-        const encodeAtQuality = (q: number, w: number, h: number): Promise<Blob> => {
+        const encodeAtQuality = (
+          q: number,
+          w: number,
+          h: number,
+          mime: 'image/jpeg' | 'image/webp' | 'image/png' = targetMime
+        ): Promise<Blob> => {
           return new Promise((resBlob, rejBlob) => {
             const canvas = document.createElement('canvas');
             canvas.width = w;
@@ -281,45 +286,65 @@ export async function compressSingleImage(
               rejBlob(new Error('Unable to create canvas context'));
               return;
             }
-            if (targetMime === 'image/jpeg') {
+            if (mime === 'image/jpeg') {
               ctx.fillStyle = '#FFFFFF';
               ctx.fillRect(0, 0, w, h);
             }
             ctx.drawImage(img, 0, 0, w, h);
             canvas.toBlob(
               (b) => (b ? resBlob(b) : rejBlob(new Error('Compression failed'))),
-              targetMime,
+              mime,
               q
             );
           });
         };
 
-        let finalBlob = await encodeAtQuality(options.quality, width, height);
+        let finalBlob = await encodeAtQuality(options.quality, width, height, targetMime);
 
-        // If user specified a targetSizeKB, binary-search quality & scale to fit under targetSizeKB
+        // If user specified a desired targetSizeKB, search quality and dimensions iteratively to fit under targetBytes
         if (options.targetSizeKB && options.targetSizeKB > 0) {
-          const targetBytes = options.targetSizeKB * 1024;
+          const targetBytes = Math.round(options.targetSizeKB * 1024);
+
           if (finalBlob.size > targetBytes) {
-            let low = 0.1;
-            let high = options.quality;
-            let bestBlob = finalBlob;
-            for (let step = 0; step < 5; step++) {
-              const mid = (low + high) / 2;
-              const candidate = await encodeAtQuality(mid, width, height);
-              bestBlob = candidate;
-              if (candidate.size > targetBytes) {
-                high = mid;
-              } else {
-                low = mid;
-              }
+            // Lossless PNG ignores quality; switch to WebP (preserves alpha) so tight KB targets can be achieved
+            if (targetMime === 'image/png') {
+              targetMime = 'image/webp';
+              finalBlob = await encodeAtQuality(Math.min(0.88, options.quality), width, height, targetMime);
             }
-            finalBlob = bestBlob;
-            // If still above targetBytes, step down resolution slightly
-            if (finalBlob.size > targetBytes) {
-              const shrinkRatio = Math.max(0.35, Math.sqrt(targetBytes / finalBlob.size) * 0.92);
-              width = Math.max(64, Math.round(width * shrinkRatio));
-              height = Math.max(64, Math.round(height * shrinkRatio));
-              finalBlob = await encodeAtQuality(Math.max(0.25, low), width, height);
+
+            const binarySearchQuality = async (w: number, h: number, maxQ: number): Promise<Blob> => {
+              let low = 0.08;
+              let high = Math.max(0.12, maxQ);
+              let bestUnder: Blob | null = null;
+              let smallestSeen = await encodeAtQuality(high, w, h, targetMime);
+              if (smallestSeen.size <= targetBytes) {
+                return smallestSeen;
+              }
+              for (let step = 0; step < 7; step++) {
+                const mid = (low + high) / 2;
+                const candidate = await encodeAtQuality(mid, w, h, targetMime);
+                if (candidate.size < smallestSeen.size) smallestSeen = candidate;
+                if (candidate.size <= targetBytes) {
+                  bestUnder = candidate;
+                  low = mid;
+                } else {
+                  high = mid;
+                }
+              }
+              return bestUnder || smallestSeen;
+            };
+
+            finalBlob = await binarySearchQuality(width, height, options.quality);
+
+            // Progressive downscale loop if target KB still requires smaller dimensions
+            for (let pass = 0; pass < 4 && finalBlob.size > targetBytes; pass++) {
+              const shrinkRatio = Math.max(0.45, Math.min(0.88, Math.sqrt(targetBytes / finalBlob.size) * 0.92));
+              const nextW = Math.max(64, Math.round(width * shrinkRatio));
+              const nextH = Math.max(64, Math.round(height * shrinkRatio));
+              if (nextW === width && nextH === height) break;
+              width = nextW;
+              height = nextH;
+              finalBlob = await binarySearchQuality(width, height, 0.86);
             }
           }
         }
@@ -338,6 +363,7 @@ export async function compressSingleImage(
           originalWidth,
           originalHeight,
           filename: `${baseName}_compressed.${ext}`,
+          mimeType: targetMime,
         });
       } catch (err) {
         URL.revokeObjectURL(objectUrl);
@@ -356,6 +382,7 @@ export async function compressSingleImage(
 export async function createZipArchive(
   files: { filename: string; blob: Blob }[]
 ): Promise<Blob> {
+  const { default: JSZip } = await import('jszip');
   const zip = new JSZip();
   files.forEach((f) => {
     zip.file(f.filename, f.blob);

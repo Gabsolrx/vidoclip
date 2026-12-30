@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
-import { saveMediaBlob } from '../../services/mediaStorage';
+import { saveMediaBlob, triggerReliableDownload, dataUrlToBlobSync } from '../../services/mediaStorage';
 import { apiFetch } from '../../config/api';
 
 interface PollinationsModel {
@@ -54,10 +54,7 @@ const TONES = ['Professional', 'Casual', 'Persuasive', 'Educational', 'Witty', '
 
 const AUDIO_FORMATS = ['mp3', 'wav', 'opus', 'aac'] as const;
 
-async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
-  const res = await fetch(dataUrl);
-  return await res.blob();
-}
+// Audio Data URLs converted synchronously via dataUrlToBlobSync
 
 export const AiWriterAudioStudio: React.FC = () => {
   const { addToast, addJob, authToken, navigateTo } = useApp();
@@ -300,7 +297,7 @@ export const AiWriterAudioStudio: React.FC = () => {
         timestamp: Date.now(),
       };
 
-      const blob = await dataUrlToBlob(payload.dataUrl);
+      const blob = dataUrlToBlobSync(payload.dataUrl, payload.mimeType || 'audio/mpeg');
       const filename = `vidoclip_voice_${Date.now()}.${item.format}`;
       await saveMediaBlob(item.id, blob, {
         filename,
@@ -337,14 +334,25 @@ export const AiWriterAudioStudio: React.FC = () => {
     );
   };
 
-  const handleDownloadAudio = (item: AudioResult) => {
-    const a = document.createElement('a');
-    a.href = item.dataUrl;
-    a.download = `vidoclip-tts-${item.voice}-${Date.now()}.${item.format}`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    addToast('success', `Downloaded ${item.format.toUpperCase()} audio`);
+  const handleDownloadAudio = async (item: AudioResult) => {
+    const filename = `vidoclip-tts-${item.voice}-${Date.now()}.${item.format}`;
+    let blob: Blob | undefined;
+    try {
+      blob = dataUrlToBlobSync(item.dataUrl, `audio/${item.format === 'mp3' ? 'mpeg' : item.format}`);
+    } catch {
+      blob = undefined;
+    }
+    const ok = await triggerReliableDownload({
+      blob,
+      dataUrl: item.dataUrl,
+      filename,
+      mimeType: blob?.type,
+    });
+    if (ok) {
+      addToast('success', `Downloaded ${item.format.toUpperCase()} audio`);
+    } else {
+      addToast('error', 'Download Failed', 'Unable to download TTS audio.');
+    }
   };
 
   const activeTaskMeta = TEXT_TASKS.find((t) => t.id === task) || TEXT_TASKS[0];

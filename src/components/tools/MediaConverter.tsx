@@ -3,7 +3,7 @@ import { DropZone } from '../common/DropZone';
 import { useApp } from '../../context/AppContext';
 import { formatBytes, extractAudioFromVideo } from '../../services/videoProcessor';
 import { compressSingleImage } from '../../services/imageProcessor';
-import { saveMediaBlob } from '../../services/mediaStorage';
+import { saveMediaBlob, triggerReliableDownload, saveFileToPhoneGallery } from '../../services/mediaStorage';
 
 interface ConversionItem {
   id: string;
@@ -147,14 +147,37 @@ export const MediaConverter: React.FC = () => {
     addToast('success', 'Conversion Complete!');
   };
 
-  const handleDownload = (item: ConversionItem) => {
-    if (!item.outputUrl) return;
-    const a = document.createElement('a');
-    a.href = item.outputUrl;
-    a.download = item.outputFilename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+  const handleDownload = async (item: ConversionItem) => {
+    if (!item.outputUrl && !item.outputBlob) return;
+    const ok = await triggerReliableDownload({
+      blob: item.outputBlob,
+      filename: item.outputFilename,
+      mimeType: item.outputBlob?.type || item.targetFormat,
+    });
+    if (ok) {
+      addToast('success', 'Downloaded File', item.outputFilename);
+    } else {
+      addToast('error', 'Download Failed', 'Unable to download the converted file.');
+    }
+  };
+
+  const handleSaveToGallery = async (item: ConversionItem) => {
+    if (!item.outputBlob) return;
+    try {
+      const outcome = await saveFileToPhoneGallery({
+        blob: item.outputBlob,
+        filename: item.outputFilename,
+        title: item.outputFilename,
+      });
+      addToast(
+        'success',
+        outcome === 'shared' ? 'Ready for Phone Gallery' : 'Saved to Downloads / Gallery',
+        outcome === 'shared' ? 'Tap Save in the share menu.' : 'Saved directly to Downloads.'
+      );
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      addToast('error', 'Save Failed', err instanceof Error ? err.message : 'Unable to save converted file.');
+    }
   };
 
   const handleRemove = (id: string) => {
@@ -247,12 +270,20 @@ export const MediaConverter: React.FC = () => {
                   )}
 
                   {item.status === 'completed' && (
-                    <button
-                      onClick={() => handleDownload(item)}
-                      className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white text-xs font-bold shadow-sm transition-all"
-                    >
-                      Download
-                    </button>
+                    <>
+                      <button
+                        onClick={() => handleDownload(item)}
+                        className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white text-xs font-bold shadow-sm transition-all cursor-pointer"
+                      >
+                        Download
+                      </button>
+                      <button
+                        onClick={() => handleSaveToGallery(item)}
+                        className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-sm transition-all cursor-pointer"
+                      >
+                        Gallery
+                      </button>
+                    </>
                   )}
 
                   <button

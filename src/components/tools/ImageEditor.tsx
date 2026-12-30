@@ -4,7 +4,12 @@ import { useApp } from '../../context/AppContext';
 import { ImageEditorSettings } from '../../types/media';
 import { processImage, ProcessedImageResult } from '../../services/imageProcessor';
 import { formatBytes } from '../../services/videoProcessor';
-import { saveMediaBlob } from '../../services/mediaStorage';
+import {
+  saveMediaBlob,
+  saveFileToPhoneGallery,
+  triggerReliableDownload,
+  dataUrlToBlobSync,
+} from '../../services/mediaStorage';
 
 export const ImageEditor: React.FC = () => {
   const { addToast, addJob, preferences } = useApp();
@@ -50,6 +55,28 @@ export const ImageEditor: React.FC = () => {
   const [historyIndex, setHistoryIndex] = useState(0);
 
   const [activeTab, setActiveTab] = useState<'adjust' | 'crop' | 'text' | 'watermark' | 'export'>('adjust');
+
+  useEffect(() => {
+    try {
+      const pending = sessionStorage.getItem('vidoclip_edit_image');
+      if (pending) {
+        sessionStorage.removeItem('vidoclip_edit_image');
+        const blob = pending.startsWith('data:')
+          ? dataUrlToBlobSync(pending, 'image/png')
+          : null;
+        if (blob) {
+          const loadedFile = new File([blob], 'ai_studio_photo.png', { type: blob.type || 'image/png' });
+          setImageFile(loadedFile);
+          setOriginalUrl(URL.createObjectURL(blob));
+        } else {
+          setOriginalUrl(pending);
+        }
+        addToast('info', 'Image loaded into Photo Editor', 'Apply filters, crop, text, or export below.');
+      }
+    } catch {
+      // Ignore storage read issues
+    }
+  }, []);
 
   const handleFilesSelected = (files: File[]) => {
     if (files.length === 0) return;
@@ -114,16 +141,16 @@ export const ImageEditor: React.FC = () => {
   const handleDownload = async () => {
     if (!processedResult) return;
 
-    const link = document.createElement('a');
-    link.href = processedResult.dataUrl;
-    link.download = processedResult.filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const blob = dataUrlToBlobSync(processedResult.dataUrl, settings.exportFormat || 'image/webp');
+    const ok = await triggerReliableDownload({
+      blob,
+      dataUrl: processedResult.dataUrl,
+      filename: processedResult.filename,
+      mimeType: blob.type || settings.exportFormat,
+    });
 
     const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     try {
-      const blob = await fetch(processedResult.dataUrl).then((r) => r.blob());
       await saveMediaBlob(jobId, blob, {
         filename: processedResult.filename,
         mimeType: blob.type || settings.exportFormat,
@@ -144,7 +171,36 @@ export const ImageEditor: React.FC = () => {
       status: 'completed',
     });
 
-    addToast('success', 'Image Saved!', `Saved as ${processedResult.filename} (${formatBytes(processedResult.size)})`);
+    if (ok) {
+      addToast('success', 'Image Saved!', `Saved as ${processedResult.filename} (${formatBytes(processedResult.size)})`);
+    } else {
+      addToast('error', 'Download Failed', 'Unable to save the edited image.');
+    }
+  };
+
+  const handleSaveToGallery = async () => {
+    if (!processedResult) return;
+    try {
+      const blob = dataUrlToBlobSync(processedResult.dataUrl, settings.exportFormat || 'image/webp');
+      const res = await saveFileToPhoneGallery({
+        blob,
+        dataUrl: processedResult.dataUrl,
+        filename: processedResult.filename,
+        title: processedResult.filename,
+      });
+      addToast(
+        'success',
+        res === 'shared' ? 'Ready for Phone Gallery' : 'Saved to Downloads / Gallery',
+        res === 'shared' ? 'Tap "Save Image" in the share menu.' : 'Saved directly to Downloads.'
+      );
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      addToast(
+        'error',
+        'Could Not Save to Gallery',
+        err instanceof Error ? err.message : 'Unable to save image to gallery.'
+      );
+    }
   };
 
   const handleReset = () => {
@@ -263,17 +319,25 @@ export const ImageEditor: React.FC = () => {
             </div>
 
             {/* Quick Export Button Bar */}
-            <div className="p-4 bg-[#121A2D] rounded-2xl border border-white/10 shadow-xl flex items-center justify-between">
+            <div className="p-4 bg-[#121A2D] rounded-2xl border border-white/10 shadow-xl flex flex-wrap items-center justify-between gap-3">
               <div>
                 <div className="text-xs font-bold text-[#F8FAFC]">Ready to save?</div>
-                <div className="text-[11px] text-[#A6B2C8]">Instant client-side export without upload</div>
+                <div className="text-[11px] text-[#A6B2C8]">Instant client-side export</div>
               </div>
-              <button
-                onClick={handleDownload}
-                className="px-6 py-3 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white font-bold rounded-xl shadow-lg shadow-[#8B5CF6]/20 text-xs transition-all cursor-pointer"
-              >
-                Download Image
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={handleSaveToGallery}
+                  className="px-4 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs transition-all cursor-pointer"
+                >
+                  Save to Gallery
+                </button>
+                <button
+                  onClick={handleDownload}
+                  className="px-6 py-3 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white font-bold rounded-xl shadow-lg shadow-[#8B5CF6]/20 text-xs transition-all cursor-pointer"
+                >
+                  Download Image
+                </button>
+              </div>
             </div>
           </div>
 

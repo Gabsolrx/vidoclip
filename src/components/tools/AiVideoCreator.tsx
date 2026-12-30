@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
-import { saveMediaBlob, saveBlobToPhoneGallery } from '../../services/mediaStorage';
+import { saveMediaBlob, saveFileToPhoneGallery, triggerReliableDownload } from '../../services/mediaStorage';
 import { AiPromptEnhancer } from '../common/AiPromptEnhancer';
 import { apiFetch } from '../../config/api';
 
@@ -17,6 +17,9 @@ interface GeneratedVideoClip {
   duration: number;
   motion: 'zoom-in' | 'zoom-out' | 'pan-right' | 'pan-left' | 'tilt-up' | 'orbit';
   videoUrl: string;
+  videoBlob?: Blob;
+  serverDownloadUrl?: string;
+  filename?: string;
   thumbnailUrl: string;
   sizeBytes: number;
   createdAt: number;
@@ -290,6 +293,8 @@ export const AiVideoCreator: React.FC = () => {
         const thumbUrl = await captureVideoFrameThumbnail(videoObjectUrl);
         const clipTitle = targetPrompt || 'Pollinations AI Video';
         const jobId = polPayload.jobId || `pol-vid-${Date.now()}`;
+        const filename = `AI_Video_${clipTitle.slice(0, 22).replace(/[^a-zA-Z0-9]+/g, '_')}.mp4`;
+        const serverDownloadUrl = typeof polPayload.videoUrl === 'string' ? polPayload.videoUrl : undefined;
         const newClip: GeneratedVideoClip = {
           id: jobId,
           mode: creationMode,
@@ -303,11 +308,13 @@ export const AiVideoCreator: React.FC = () => {
           duration: polPayload.duration || duration,
           motion,
           videoUrl: videoObjectUrl,
+          videoBlob: mp4Blob,
+          serverDownloadUrl,
+          filename,
           thumbnailUrl: thumbUrl,
           sizeBytes: mp4Blob.size,
           createdAt: Date.now(),
         };
-        const filename = `AI_Video_${clipTitle.slice(0, 22).replace(/[^a-zA-Z0-9]+/g, '_')}.mp4`;
         await saveMediaBlob(jobId, mp4Blob, { filename, mimeType: 'video/mp4', title: clipTitle, thumbnail: thumbUrl });
         setCurrentVideo(newClip);
         setHistory((prev) => [newClip, ...prev]);
@@ -321,7 +328,7 @@ export const AiVideoCreator: React.FC = () => {
           status: 'completed',
           progress: 100,
           createdAt: Date.now(),
-          downloadUrl: videoObjectUrl,
+          downloadUrl: serverDownloadUrl || videoObjectUrl,
           thumbnail: thumbUrl,
         });
         setProgress(100);
@@ -416,6 +423,11 @@ export const AiVideoCreator: React.FC = () => {
 
       const clipTitle =
         targetPrompt || (uploadedImageName ? `Animated ${uploadedImageName}` : 'Animated Image Video');
+      const filename = `AI_Video_${clipTitle.slice(0, 22).replace(/[^a-zA-Z0-9]+/g, '_')}.mp4`;
+      const serverDownloadUrl =
+        typeof completedJob?.outputUrl === 'string' && completedJob.outputUrl
+          ? completedJob.outputUrl
+          : `/api/ai/jobs/${encodeURIComponent(queuedId)}/download`;
 
       const newClip: GeneratedVideoClip = {
         id: `vid-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -430,12 +442,14 @@ export const AiVideoCreator: React.FC = () => {
         duration,
         motion,
         videoUrl: videoObjectUrl,
+        videoBlob: mp4Blob,
+        serverDownloadUrl,
+        filename,
         thumbnailUrl: thumbUrl,
         sizeBytes: mp4Blob.size,
         createdAt: Date.now(),
       };
 
-      const filename = `AI_Video_${clipTitle.slice(0, 22).replace(/[^a-zA-Z0-9]+/g, '_')}.mp4`;
       await saveMediaBlob(queuedId, mp4Blob, {
         filename,
         mimeType: 'video/mp4',
@@ -456,7 +470,7 @@ export const AiVideoCreator: React.FC = () => {
         status: 'completed',
         progress: 100,
         createdAt: Date.now(),
-        downloadUrl: videoObjectUrl,
+        downloadUrl: serverDownloadUrl || videoObjectUrl,
         thumbnail: thumbUrl,
       });
 
@@ -471,34 +485,49 @@ export const AiVideoCreator: React.FC = () => {
     }
   };
 
-  const handleDownloadMp4 = (clip: GeneratedVideoClip) => {
-    const link = document.createElement('a');
-    link.href = clip.videoUrl;
+  const buildClipFilename = (clip: GeneratedVideoClip) => {
     const cleanSlug = clip.prompt
       .slice(0, 28)
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '_')
       .replace(/^_+|_+$/g, '');
-    link.download = `vidoclip_${cleanSlug || 'ai_video'}_${clip.aspectRatio.replace(':', 'x')}.mp4`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    addToast('success', 'MP4 Video Downloaded', 'Saved directly to your device downloads.');
+    return clip.filename || `vidoclip_${cleanSlug || 'ai_video'}_${clip.aspectRatio.replace(':', 'x')}.mp4`;
+  };
+
+  const handleDownloadMp4 = async (clip: GeneratedVideoClip) => {
+    const ok = await triggerReliableDownload({
+      blob: clip.videoBlob,
+      serverUrl: clip.serverDownloadUrl,
+      filename: buildClipFilename(clip),
+      mimeType: 'video/mp4',
+    });
+    if (ok) {
+      addToast('success', 'MP4 Video Downloaded', 'Saved directly to your device downloads.');
+    } else {
+      addToast('error', 'Download Failed', 'Unable to access MP4 video stream.');
+    }
   };
 
   const handleSaveClipToGallery = async (clip: GeneratedVideoClip) => {
     try {
-      const res = await fetch(clip.videoUrl);
-      const blob = await res.blob();
-      const cleanSlug = clip.prompt.slice(0, 24).toLowerCase().replace(/[^a-z0-9]+/g, '_');
-      const outcome = await saveBlobToPhoneGallery(blob, `vidoclip_${cleanSlug || 'ai_video'}.mp4`, clip.prompt);
+      const outcome = await saveFileToPhoneGallery({
+        blob: clip.videoBlob,
+        serverUrl: clip.serverDownloadUrl,
+        filename: buildClipFilename(clip),
+        title: clip.prompt,
+      });
       addToast(
         'success',
         outcome === 'shared' ? 'Ready for Phone Gallery' : 'Saved to Downloads',
         outcome === 'shared' ? 'Tap "Save Video" in the share sheet.' : 'Saved to device Downloads folder.'
       );
-    } catch {
-      // ignore cancel
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      addToast(
+        'error',
+        'Could Not Save to Gallery',
+        err instanceof Error ? err.message : 'Unable to save video to gallery.'
+      );
     }
   };
 

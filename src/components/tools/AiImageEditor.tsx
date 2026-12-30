@@ -1,6 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
-import { saveMediaBlob, saveBlobToPhoneGallery } from '../../services/mediaStorage';
+import {
+  saveMediaBlob,
+  saveFileToPhoneGallery,
+  triggerReliableDownload,
+  dataUrlToBlobSync,
+} from '../../services/mediaStorage';
 import { AiPromptEnhancer } from '../common/AiPromptEnhancer';
 import { apiFetch } from '../../config/api';
 
@@ -12,6 +17,9 @@ interface EditHistoryEntry {
   license: string;
   originalUrl: string;
   editedUrl: string;
+  blob?: Blob;
+  serverOutputUrl?: string;
+  filename?: string;
   timestamp: number;
 }
 
@@ -53,10 +61,7 @@ const QUICK_EDIT_INSTRUCTIONS = [
   },
 ];
 
-async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
-  const res = await fetch(dataUrl);
-  return await res.blob();
-}
+// Data URLs are converted synchronously via dataUrlToBlobSync to preserve mobile Share user activation
 
 export const AiImageEditor: React.FC = () => {
   const { navigateTo, addJob, addToast, user, authToken } = useApp();
@@ -192,6 +197,12 @@ export const AiImageEditor: React.FC = () => {
       setProgress(100);
       setStatusText('AI edit completed!');
 
+      const blob = dataUrlToBlobSync(payload.dataUrl, 'image/png');
+      const jobId = payload.jobId || `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const slug = sourceFileName.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+      const filename = `${slug || 'photo'}_ai_edited.png`;
+      const serverOutputUrl = typeof payload.outputUrl === 'string' ? payload.outputUrl : undefined;
+
       const entry: EditHistoryEntry = {
         id: `aiedit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         instruction: cleanInstruction,
@@ -200,13 +211,11 @@ export const AiImageEditor: React.FC = () => {
         license: payload.license || 'Apache-2.0',
         originalUrl: sourceImage,
         editedUrl: payload.dataUrl,
+        blob,
+        serverOutputUrl,
+        filename,
         timestamp: Date.now(),
       };
-
-      const blob = await dataUrlToBlob(payload.dataUrl);
-      const jobId = payload.jobId || `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const slug = sourceFileName.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
-      const filename = `${slug || 'photo'}_ai_edited.png`;
 
       await saveMediaBlob(jobId, blob, {
         filename,
@@ -223,7 +232,7 @@ export const AiImageEditor: React.FC = () => {
         processedSize: blob.size,
         mimeType: 'image/png',
         status: 'completed',
-        downloadUrl: payload.dataUrl,
+        downloadUrl: serverOutputUrl || payload.dataUrl,
         thumbnail: payload.dataUrl,
       });
 
@@ -240,29 +249,44 @@ export const AiImageEditor: React.FC = () => {
     }
   };
 
-  const handleDownloadPng = () => {
+  const handleDownloadPng = async () => {
     if (!editedResult) return;
-    const a = document.createElement('a');
-    a.href = editedResult.editedUrl;
-    a.download = `vidoclip-ai-edit-${Date.now()}.png`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    addToast('success', 'Downloaded Edited PNG');
+    const ok = await triggerReliableDownload({
+      blob: editedResult.blob,
+      dataUrl: editedResult.editedUrl,
+      serverUrl: editedResult.serverOutputUrl,
+      filename: editedResult.filename || `vidoclip-ai-edit-${Date.now()}.png`,
+      mimeType: 'image/png',
+    });
+    if (ok) {
+      addToast('success', 'Downloaded Edited PNG');
+    } else {
+      addToast('error', 'Download Failed', 'Unable to download the edited image.');
+    }
   };
 
   const handleSaveToGallery = async () => {
     if (!editedResult) return;
     try {
-      const blob = await dataUrlToBlob(editedResult.editedUrl);
-      const res = await saveBlobToPhoneGallery(blob, `vidoclip-ai-edit-${Date.now()}.png`, editedResult.instruction);
+      const res = await saveFileToPhoneGallery({
+        blob: editedResult.blob,
+        dataUrl: editedResult.editedUrl,
+        serverUrl: editedResult.serverOutputUrl,
+        filename: editedResult.filename || `vidoclip-ai-edit-${Date.now()}.png`,
+        title: editedResult.instruction,
+      });
       addToast(
         'success',
         res === 'shared' ? 'Ready for Phone Gallery' : 'Saved to Downloads / Gallery',
         res === 'shared' ? 'Tap "Save Image" in the share menu.' : 'Saved directly to Downloads.'
       );
-    } catch {
-      // ignore user cancel
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      addToast(
+        'error',
+        'Could Not Save to Gallery',
+        err instanceof Error ? err.message : 'Unable to save image to gallery.'
+      );
     }
   };
 

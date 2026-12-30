@@ -1,3 +1,5 @@
+import { apiFetch, buildApiUrl } from '../config/api';
+
 // Persistent client-side IndexedDB media storage for downloaded videos,
 // compressed videos, AI generated images, and AI generated videos.
 
@@ -135,17 +137,182 @@ export async function clearAllMediaBlobs(): Promise<void> {
   }
 }
 
-export function triggerBlobDownload(blob: Blob, filename: string): string {
-  const url = URL.createObjectURL(blob);
+export function inferMimeTypeFromFilename(filename: string, fallback?: string): string {
+  if (fallback && fallback !== 'application/octet-stream' && fallback !== '') {
+    return fallback;
+  }
+  const lower = (filename || '').toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.mov')) return 'video/quicktime';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.m4a')) return 'audio/mp4';
+  if (lower.endsWith('.aac')) return 'audio/aac';
+  if (lower.endsWith('.ogg')) return 'audio/ogg';
+  if (lower.endsWith('.opus')) return 'audio/opus';
+  if (lower.endsWith('.zip')) return 'application/zip';
+  return 'application/octet-stream';
+}
+
+export function dataUrlToBlobSync(dataUrlOrBase64: string, fallbackMime = 'image/png'): Blob {
+  const isDataUri = dataUrlOrBase64.startsWith('data:');
+  let mime = fallbackMime;
+  let b64 = dataUrlOrBase64;
+  if (isDataUri) {
+    const commaIdx = dataUrlOrBase64.indexOf(',');
+    const header = commaIdx > -1 ? dataUrlOrBase64.slice(5, commaIdx) : '';
+    const semiIdx = header.indexOf(';');
+    if (semiIdx > 0) {
+      mime = header.slice(0, semiIdx) || fallbackMime;
+    } else if (header && !header.includes('base64')) {
+      mime = header;
+    }
+    b64 = commaIdx > -1 ? dataUrlOrBase64.slice(commaIdx + 1) : '';
+  }
+  const binary = atob(b64.replace(/\s+/g, ''));
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+export function isMobileOrEmbeddedBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|wv\)/i.test(ua);
+}
+
+function appendDownloadQueryParam(rawUrl: string): string {
+  const full = buildApiUrl(rawUrl);
+  if (!full || full.startsWith('blob:') || full.startsWith('data:')) return full;
+  try {
+    const parsed = new URL(full, typeof window !== 'undefined' ? window.location.origin : 'https://vidoclip.com');
+    if (parsed.pathname.startsWith('/api/') && !parsed.searchParams.has('download')) {
+      parsed.searchParams.set('download', '1');
+    }
+    return parsed.toString();
+  } catch {
+    return full.includes('?') ? `${full}&download=1` : `${full}?download=1`;
+  }
+}
+
+export function triggerUrlDownload(url: string, filename: string): void {
   const link = document.createElement('a');
   link.href = url;
   link.download = filename;
+  link.rel = 'noopener';
   link.style.display = 'none';
   document.body.appendChild(link);
   link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 15000);
+  // Delay DOM cleanup so iOS Safari / Android Chrome / WebViews don't abort the download prematurely
+  setTimeout(() => {
+    try {
+      link.remove();
+    } catch {
+      // ignore
+    }
+  }, 2500);
+}
+
+export function triggerBlobDownload(blob: Blob, filename: string): string {
+  const url = URL.createObjectURL(blob);
+  triggerUrlDownload(url, filename);
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
   return url;
+}
+
+export async function stageBlobForHttpDownload(
+  blob: Blob,
+  filename: string,
+  mimeType?: string
+): Promise<string | null> {
+  if (blob.size <= 0 || blob.size > 150 * 1024 * 1024) return null;
+  try {
+    const safeMime = inferMimeTypeFromFilename(filename, mimeType || blob.type);
+    const params = new URLSearchParams({
+      filename,
+      mimeType: safeMime,
+    });
+    const res = await apiFetch(`/api/media/stage-download?${params.toString()}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+      },
+      body: blob,
+      timeoutMs: 90_000,
+    });
+    if (!res.ok) return null;
+    const payload = await res.json().catch(() => null);
+    if (payload?.downloadUrl) {
+      return buildApiUrl(payload.downloadUrl);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function triggerReliableDownload(options: {
+  blob?: Blob | null;
+  dataUrl?: string | null;
+  serverUrl?: string | null;
+  filename: string;
+  mimeType?: string;
+}): Promise<boolean> {
+  const filename = options.filename || 'vidoclip_media';
+  const safeMime = inferMimeTypeFromFilename(filename, options.mimeType || options.blob?.type);
+
+  // Materialize inline data: URI synchronously instead of passing huge data: URIs into <a href>
+  let localBlob = options.blob || null;
+  if (!localBlob && options.dataUrl && options.dataUrl.startsWith('data:')) {
+    try {
+      localBlob = dataUrlToBlobSync(options.dataUrl, safeMime);
+    } catch {
+      localBlob = null;
+    }
+  }
+
+  const validServerUrl =
+    options.serverUrl && !options.serverUrl.startsWith('blob:') && !options.serverUrl.startsWith('data:')
+      ? appendDownloadQueryParam(options.serverUrl)
+      : null;
+
+  // On mobile/Android/iOS/WebViews, real HTTPS Content-Disposition attachment URLs prevent OS DownloadManager "Download failed" errors
+  if (isMobileOrEmbeddedBrowser()) {
+    if (validServerUrl) {
+      triggerUrlDownload(validServerUrl, filename);
+      return true;
+    }
+    if (localBlob) {
+      const stagedUrl = await stageBlobForHttpDownload(localBlob, filename, safeMime);
+      if (stagedUrl) {
+        triggerUrlDownload(stagedUrl, filename);
+        return true;
+      }
+      triggerBlobDownload(localBlob, filename);
+      return true;
+    }
+  }
+
+  // On desktop browsers, instant local blob download avoids an unnecessary network roundtrip
+  if (localBlob) {
+    triggerBlobDownload(localBlob, filename);
+    return true;
+  }
+
+  if (validServerUrl) {
+    triggerUrlDownload(validServerUrl, filename);
+    return true;
+  }
+
+  return false;
 }
 
 export async function downloadMediaJob(job: {
@@ -155,22 +322,94 @@ export async function downloadMediaJob(job: {
 }): Promise<boolean> {
   const record = await getMediaBlob(job.id);
   if (record?.blob) {
-    triggerBlobDownload(record.blob, record.filename || job.name || 'vidoclip_media');
-    return true;
+    return await triggerReliableDownload({
+      blob: record.blob,
+      serverUrl: job.downloadUrl,
+      filename: record.filename || job.name || 'vidoclip_media',
+      mimeType: record.mimeType,
+    });
   }
 
-  if (job.downloadUrl && !job.downloadUrl.startsWith('blob:')) {
-    const link = document.createElement('a');
-    link.href = job.downloadUrl;
-    link.download = job.name || 'vidoclip_media';
-    link.style.display = 'none';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    return true;
+  if (job.downloadUrl) {
+    if (job.downloadUrl.startsWith('data:')) {
+      return await triggerReliableDownload({
+        dataUrl: job.downloadUrl,
+        filename: job.name || 'vidoclip_media',
+      });
+    }
+    if (!job.downloadUrl.startsWith('blob:')) {
+      return await triggerReliableDownload({
+        serverUrl: job.downloadUrl,
+        filename: job.name || 'vidoclip_media',
+      });
+    }
   }
 
   return false;
+}
+
+export async function saveFileToPhoneGallery(options: {
+  blob?: Blob | null;
+  dataUrl?: string | null;
+  serverUrl?: string | null;
+  filename: string;
+  title?: string;
+}): Promise<'shared' | 'downloaded'> {
+  const filename = options.filename || 'vidoclip_media';
+
+  // Materialize blob synchronously so navigator.share keeps transient user-gesture activation
+  let localBlob = options.blob || null;
+  if (!localBlob && options.dataUrl && options.dataUrl.startsWith('data:')) {
+    try {
+      localBlob = dataUrlToBlobSync(options.dataUrl, inferMimeTypeFromFilename(filename));
+    } catch {
+      localBlob = null;
+    }
+  }
+
+  const safeType = inferMimeTypeFromFilename(filename, localBlob?.type);
+
+  if (localBlob && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+    try {
+      const file = new File([localBlob], filename, { type: safeType });
+      if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: options.title || filename,
+        });
+        return 'shared';
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw err;
+      }
+      // Share sheet unavailable on this device/browser; fall through to reliable download
+    }
+  }
+
+  // If we only had a remote/server URL, fetch blob once for device save or download directly via HTTPS URL
+  if (!localBlob && options.serverUrl && !options.serverUrl.startsWith('blob:')) {
+    try {
+      const res = await fetch(appendDownloadQueryParam(options.serverUrl), { credentials: 'include' });
+      if (res.ok) {
+        localBlob = await res.blob();
+      }
+    } catch {
+      // Fall back to direct URL download
+    }
+  }
+
+  const ok = await triggerReliableDownload({
+    blob: localBlob,
+    dataUrl: options.dataUrl,
+    serverUrl: options.serverUrl,
+    filename,
+    mimeType: safeType,
+  });
+  if (!ok) {
+    throw new Error('Could not access media file to save.');
+  }
+  return 'downloaded';
 }
 
 export async function saveBlobToPhoneGallery(
@@ -178,32 +417,9 @@ export async function saveBlobToPhoneGallery(
   filename: string,
   title?: string
 ): Promise<'shared' | 'downloaded'> {
-  const safeType =
-    blob.type && blob.type !== 'application/octet-stream'
-      ? blob.type
-      : filename.endsWith('.png')
-      ? 'image/png'
-      : filename.endsWith('.jpg') || filename.endsWith('.jpeg')
-      ? 'image/jpeg'
-      : filename.endsWith('.mp3')
-      ? 'audio/mpeg'
-      : 'video/mp4';
-
-  try {
-    const file = new File([blob], filename, { type: safeType });
-    if (typeof navigator !== 'undefined' && navigator.canShare && navigator.canShare({ files: [file] })) {
-      await navigator.share({
-        files: [file],
-        title: title || filename,
-      });
-      return 'shared';
-    }
-  } catch (err: any) {
-    if (err?.name === 'AbortError') {
-      throw err;
-    }
-  }
-
-  triggerBlobDownload(blob, filename);
-  return 'downloaded';
+  return await saveFileToPhoneGallery({
+    blob,
+    filename,
+    title,
+  });
 }

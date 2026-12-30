@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
+import compression from 'compression';
 import session from 'express-session';
 import path from 'path';
 import os from 'os';
@@ -182,6 +183,76 @@ function runFfmpeg(args: string[], timeoutMs = 180000): Promise<void> {
         stderr += chunk.toString();
       }
     });
+    const timer = setTimeout(() => {
+      proc.kill('SIGKILL');
+      reject(new Error('FFmpeg video processing timed out'));
+    }, timeoutMs);
+
+    proc.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`FFmpeg exited with code ${code}: ${stderr.slice(-400)}`));
+      }
+    });
+  });
+}
+
+// Helper: Run FFmpeg with live `-progress pipe:1` parsing so long encodes report real percentage
+function runFfmpegWithProgress(
+  args: string[],
+  durationSec: number,
+  onProgress: (pct: number, processedSec: number) => void,
+  timeoutMs = 240000
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cleanArgs = [...args];
+    const progressArgs = ['-progress', 'pipe:1', '-nostats', ...cleanArgs];
+    const proc = spawn(getFfmpegPath(), progressArgs, {
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    let stdoutBuf = '';
+    const safeDuration = Math.max(0.5, durationSec);
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString();
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('out_time_us=')) {
+          const us = Number(trimmed.slice('out_time_us='.length));
+          if (Number.isFinite(us) && us >= 0) {
+            const sec = us / 1_000_000;
+            const pct = Math.min(98, Math.max(1, Math.round((sec / safeDuration) * 100)));
+            onProgress(pct, Math.min(safeDuration, sec));
+          }
+        } else if (trimmed.startsWith('out_time_ms=')) {
+          const msOrUs = Number(trimmed.slice('out_time_ms='.length));
+          if (Number.isFinite(msOrUs) && msOrUs >= 0) {
+            const sec = msOrUs / 1_000_000;
+            const pct = Math.min(98, Math.max(1, Math.round((sec / safeDuration) * 100)));
+            onProgress(pct, Math.min(safeDuration, sec));
+          }
+        } else if (trimmed === 'progress=end') {
+          onProgress(99, safeDuration);
+        }
+      }
+    });
+
+    proc.stderr.on('data', (chunk: Buffer) => {
+      if (stderr.length < 4096) {
+        stderr += chunk.toString();
+      }
+    });
+
     const timer = setTimeout(() => {
       proc.kill('SIGKILL');
       reject(new Error('FFmpeg video processing timed out'));
@@ -555,7 +626,9 @@ function appendOutputAccessUrl(
   jobId: string,
   userId: string
 ): string | undefined {
-  if (!outputUrl || !outputUrl.startsWith('/api/ai/')) return outputUrl;
+  if (!outputUrl || (!outputUrl.startsWith('/api/ai/') && !outputUrl.startsWith('/api/media/'))) {
+    return outputUrl;
+  }
   const cleanBase = outputUrl.split('?')[0];
   const access = signOutputAccessToken(jobId, userId);
   return `${cleanBase}?access=${encodeURIComponent(access)}`;
@@ -739,6 +812,12 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+  app.use(
+    compression({
+      threshold: 1024,
+      level: 6,
+    })
+  );
 
   app.use((_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -825,6 +904,10 @@ async function startServer() {
     res.setHeader(
       'Access-Control-Allow-Headers',
       'Content-Type,Authorization,X-Requested-With,X-CSRF-Token,X-Admin-Confirm'
+    );
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Disposition,Content-Length,X-Estimated-Content-Length,X-Original-Size,X-Compressed-Size,X-Video-Duration,X-AI-Model,X-AI-Provider'
     );
     res.setHeader('Access-Control-Max-Age', '86400');
 
@@ -1813,8 +1896,11 @@ async function startServer() {
         res.status(404).json({ error: 'Generated output file not found.' });
         return;
       }
+      const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+      const safeFilename = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_') || `${jobId}.bin`;
       res.setHeader('Content-Type', job?.mimeType || asset.mimeType);
       res.setHeader('Content-Length', String(asset.buffer.length));
+      res.setHeader('Content-Disposition', `${wantsDownload ? 'attachment' : 'inline'}; filename="${safeFilename}"`);
       res.setHeader('Cache-Control', 'private, max-age=3600');
       res.send(asset.buffer);
     } catch (err) {
@@ -1831,11 +1917,14 @@ async function startServer() {
         return;
       }
 
+      const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+      const dispType = wantsDownload ? 'attachment' : 'inline';
+
       const cached = getActiveJobBuffer(jobId);
       if (cached) {
         res.setHeader('Content-Type', cached.mimeType);
         res.setHeader('Content-Length', String(cached.buffer.length));
-        res.setHeader('Content-Disposition', `inline; filename="${cached.filename}"`);
+        res.setHeader('Content-Disposition', `${dispType}; filename="${cached.filename}"`);
         res.setHeader('Cache-Control', 'no-store');
         res.send(cached.buffer);
         return;
@@ -1853,7 +1942,7 @@ async function startServer() {
         if (asset) {
           res.setHeader('Content-Type', job?.mimeType || asset.mimeType);
           res.setHeader('Content-Length', String(asset.buffer.length));
-          res.setHeader('Content-Disposition', `inline; filename="${asset.filename}"`);
+          res.setHeader('Content-Disposition', `${dispType}; filename="${asset.filename}"`);
           res.setHeader('Cache-Control', 'private, max-age=3600');
           res.send(asset.buffer);
           return;
@@ -2092,7 +2181,7 @@ async function startServer() {
   const handleBackgroundRemove = async (req: Request, res: Response) => {
     const {
       imageBase64,
-      model = 'briaai/RMBG-2.0',
+      model = 'rembg/isnet-general-use',
       allowPaidProviders = false,
     } = req.body || {};
     const verifiedUserId = await resolveVerifiedActorId(req);
@@ -2102,11 +2191,18 @@ async function startServer() {
     }
     if (!checkAiDailyLimit(res)) return;
 
+    const requestedModel =
+      typeof model === 'string' && model.trim()
+        ? model.trim() === 'briaai/RMBG-2.0'
+          ? 'briaai/RMBG-1.4'
+          : model.trim()
+        : 'rembg/isnet-general-use';
+
     const jobId = `bgjob-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     try {
       const result = await removeOpenSourceImageBackground(
         imageBase64,
-        typeof model === 'string' ? model : 'briaai/RMBG-2.0',
+        requestedModel,
         Boolean(allowPaidProviders)
       );
       const outBuf = decodeBase64DataUrl(result.dataUrl);
@@ -2390,8 +2486,438 @@ async function startServer() {
   app.post('/api/ai/generate-video', requireUserOrAdminAuth, aiMediaRateLimiter, handleAiVideoGeneration);
 
   // ============================================================================
-  // 3B. HIGH-FIDELITY SERVER VIDEO COMPRESSOR (STRICT SIZE REDUCTION + QUALITY)
+  // 3A. TEMPORARY STAGED HTTPS DOWNLOADS (MOBILE / BROWSER DOWNLOAD RELIABILITY)
   // ============================================================================
+  interface StagedDownloadEntry {
+    filePath: string;
+    filename: string;
+    mimeType: string;
+    ownerId: string;
+    sizeBytes: number;
+    expiresAt: number;
+  }
+  const stagedDownloads = new Map<string, StagedDownloadEntry>();
+
+  interface AsyncVideoCompressJob {
+    id: string;
+    ownerId: string;
+    status: 'queued' | 'processing' | 'completed' | 'failed';
+    progress: number;
+    phase: string;
+    processedSeconds: number;
+    totalSeconds: number;
+    originalSize: number;
+    compressedSize?: number;
+    inputPath: string;
+    outputPath: string;
+    filename: string;
+    downloadUrl?: string;
+    error?: string;
+    expiresAt: number;
+  }
+  const asyncVideoCompressJobs = new Map<string, AsyncVideoCompressJob>();
+
+  const cleanupTempJobStores = () => {
+    const now = Date.now();
+    for (const [id, entry] of stagedDownloads.entries()) {
+      if (entry.expiresAt <= now) {
+        stagedDownloads.delete(id);
+        void removeTempFiles([entry.filePath]);
+      }
+    }
+    for (const [id, job] of asyncVideoCompressJobs.entries()) {
+      if (job.expiresAt <= now) {
+        asyncVideoCompressJobs.delete(id);
+        void removeTempFiles([job.inputPath, job.outputPath]);
+      }
+    }
+  };
+  const tempCleanupInterval = setInterval(cleanupTempJobStores, 120_000);
+  tempCleanupInterval.unref();
+
+  app.post(
+    '/api/media/stage-download',
+    requireUserOrAdminAuth,
+    aiMediaRateLimiter,
+    express.raw({ type: '*/*', limit: '160mb' }),
+    async (req: Request, res: Response) => {
+      try {
+        const bodyBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (bodyBuffer.length < 16) {
+          res.status(400).json({ error: 'Empty file payload for download staging.' });
+          return;
+        }
+        const ownerId = await resolveVerifiedActorId(req);
+        const rawFilename = String(req.query.filename || 'vidoclip_media.bin').trim();
+        const safeFilename =
+          path.basename(rawFilename).replace(/[^a-zA-Z0-9._-]/g, '_') || 'vidoclip_media.bin';
+        const ext = path.extname(safeFilename).toLowerCase() || '.bin';
+        const rawMime = String(req.query.mimeType || 'application/octet-stream').trim().toLowerCase();
+        const safeMime = /^(image|video|audio)\/[a-z0-9.+-]+$|^application\/(zip|octet-stream|pdf)$/i.test(rawMime)
+          ? rawMime
+          : 'application/octet-stream';
+
+        cleanupTempJobStores();
+        if (stagedDownloads.size >= 200) {
+          const oldestKey = stagedDownloads.keys().next().value;
+          if (oldestKey) {
+            const oldest = stagedDownloads.get(oldestKey);
+            stagedDownloads.delete(oldestKey);
+            if (oldest) void removeTempFiles([oldest.filePath]);
+          }
+        }
+
+        const stageId = `stg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const tempPath = createConfinedTempPath(stageId, ext);
+        await fs.promises.writeFile(tempPath, bodyBuffer);
+
+        stagedDownloads.set(stageId, {
+          filePath: tempPath,
+          filename: safeFilename,
+          mimeType: safeMime,
+          ownerId,
+          sizeBytes: bodyBuffer.length,
+          expiresAt: Date.now() + 15 * 60 * 1000,
+        });
+
+        const access = signOutputAccessToken(stageId, ownerId, 15 * 60 * 1000);
+        const downloadUrl = `/api/media/staged-download/${encodeURIComponent(stageId)}?access=${encodeURIComponent(access)}&download=1`;
+        res.json({
+          stageId,
+          downloadUrl,
+          filename: safeFilename,
+          sizeBytes: bodyBuffer.length,
+        });
+      } catch (err: any) {
+        res.status(500).json({ error: err?.message || 'Failed to prepare staged download.' });
+      }
+    }
+  );
+
+  app.get('/api/media/staged-download/:stageId', async (req: Request, res: Response) => {
+    const stageId = String(req.params.stageId || '').trim();
+    const entry = stagedDownloads.get(stageId);
+    if (!entry || entry.expiresAt <= Date.now() || !fs.existsSync(entry.filePath)) {
+      res.status(404).json({ error: 'Download link expired. Please click Download again.' });
+      return;
+    }
+    if (!(await authorizeJobAssetAccess(req, res, stageId, entry.ownerId))) {
+      return;
+    }
+    res.setHeader('Content-Type', entry.mimeType);
+    res.setHeader('Content-Length', String(entry.sizeBytes));
+    res.setHeader('Content-Disposition', `attachment; filename="${entry.filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    const stream = fs.createReadStream(entry.filePath);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Failed to stream download.' });
+      }
+    });
+    stream.pipe(res);
+  });
+
+  // Shared helper to compute fast FFmpeg video compression plan
+  function buildFastCompressPlan(
+    preset: string,
+    inputSize: number,
+    probe: ProbeInfo,
+    resolutionScale: number,
+    includeAudio: boolean,
+    targetBitrateMbps: number,
+    fps: number
+  ) {
+    const durationSec = Math.max(0.5, probe.durationSec);
+    const sourceTotalBps = Math.max(
+      100000,
+      probe.bitRateBps > 0 ? probe.bitRateBps : Math.round((inputSize * 8) / durationSec)
+    );
+    const isLargeInput = inputSize > 45 * 1024 * 1024;
+
+    let ratio = 0.54;
+    let crf = 23;
+    let ffmpegPreset = isLargeInput ? 'superfast' : 'veryfast';
+
+    if (preset === 'high') {
+      ratio = 0.72;
+      crf = 21;
+      ffmpegPreset = isLargeInput ? 'veryfast' : 'fast';
+    } else if (preset === 'small') {
+      ratio = 0.36;
+      crf = 26;
+      ffmpegPreset = 'superfast';
+    } else if (preset === 'social') {
+      ratio = 0.58;
+      crf = 22;
+      ffmpegPreset = 'veryfast';
+    } else if (preset === 'custom' && targetBitrateMbps > 0) {
+      const requestedBps = targetBitrateMbps * 1_000_000;
+      ratio = Math.min(0.82, Math.max(0.18, requestedBps / sourceTotalBps));
+      crf = ratio > 0.65 ? 21 : ratio > 0.45 ? 23 : 26;
+      ffmpegPreset = isLargeInput ? 'superfast' : 'veryfast';
+    }
+
+    const audioBps =
+      includeAudio && probe.hasAudio
+        ? Math.min(128000, Math.max(48000, Math.round(sourceTotalBps * 0.14)))
+        : 0;
+    const targetTotalBps = Math.max(70000, Math.round(sourceTotalBps * ratio));
+    const targetVideoBps = Math.max(45000, targetTotalBps - audioBps);
+    const targetVideoKbps = Math.max(45, Math.round(targetVideoBps / 1000));
+    const audioKbps = Math.max(48, Math.round(audioBps / 1000));
+
+    const vfParts: string[] = [];
+    if (resolutionScale < 0.99) {
+      const scaledW = Math.max(160, Math.round((probe.width * resolutionScale) / 2) * 2);
+      const scaledH = Math.max(120, Math.round((probe.height * resolutionScale) / 2) * 2);
+      vfParts.push(`scale=${scaledW}:${scaledH}:flags=fast_bilinear`);
+    } else if (probe.width % 2 !== 0 || probe.height % 2 !== 0) {
+      const evenW = Math.round(probe.width / 2) * 2;
+      const evenH = Math.round(probe.height / 2) * 2;
+      vfParts.push(`scale=${evenW}:${evenH}:flags=fast_bilinear`);
+    }
+    vfParts.push('setsar=1', 'format=yuv420p');
+
+    const buildEncodeArgs = (
+      inPath: string,
+      outPath: string,
+      crfVal: number,
+      maxKbps: number,
+      forceAbr: boolean
+    ): string[] => {
+      const args = [
+        '-y',
+        '-threads', '0',
+        '-i', inPath,
+        '-vf', vfParts.join(','),
+        ...(fps > 0 ? ['-r', String(fps)] : []),
+        '-c:v', 'libx264',
+        '-preset', ffmpegPreset,
+        '-profile:v', 'main',
+      ];
+      if (forceAbr) {
+        args.push(
+          '-b:v', `${Math.max(40, Math.round(maxKbps * 0.85))}k`,
+          '-maxrate', `${maxKbps}k`,
+          '-bufsize', `${maxKbps * 2}k`
+        );
+      } else {
+        args.push(
+          '-crf', String(crfVal),
+          '-maxrate', `${maxKbps}k`,
+          '-bufsize', `${maxKbps * 2}k`
+        );
+      }
+      if (includeAudio && probe.hasAudio) {
+        args.push('-c:a', 'aac', '-b:a', `${audioKbps}k`);
+      } else {
+        args.push('-an');
+      }
+      args.push('-movflags', '+faststart', '-f', 'mp4', outPath);
+      return args;
+    };
+
+    return { durationSec, crf, targetVideoKbps, buildEncodeArgs };
+  }
+
+  // ============================================================================
+  // 3B. ASYNC & SYNC FAST SERVER VIDEO COMPRESSOR (REAL FFMPEG PROGRESS)
+  // ============================================================================
+  app.post(
+    '/api/media/compress-video/start',
+    requireUserOrAdminAuth,
+    aiMediaRateLimiter,
+    enforceVideoUploadLimitHeader,
+    express.raw({ type: '*/*', limit: '2100mb' }),
+    async (req: Request, res: Response) => {
+      const bodyBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const allowedMB = await getAllowedVideoUploadMB((req as RequestWithSession).verifiedSession);
+      if (bodyBuffer.length > allowedMB * 1024 * 1024) {
+        res.status(413).json({
+          error: `Uploaded video exceeds the maximum allowed limit of ${allowedMB} MB for your current plan.`,
+        });
+        return;
+      }
+      if (bodyBuffer.length < 128) {
+        res.status(400).json({ error: 'Missing or empty video file payload.' });
+        return;
+      }
+
+      const ownerId = await resolveVerifiedActorId(req);
+      const preset = String(req.query.preset || 'balanced');
+      const resolutionScale = Math.min(1.0, Math.max(0.25, Number(req.query.resolutionScale) || 1.0));
+      const includeAudio = String(req.query.includeAudio ?? 'true') !== 'false';
+      const targetBitrateMbps = Number(req.query.targetBitrateMbps) || 0;
+      const fps = Math.min(60, Math.max(15, Number(req.query.fps) || 0));
+
+      const jobId = `vcomp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const inPath = createConfinedTempPath(`${jobId}-in`, '.mp4');
+      const outPath = createConfinedTempPath(`${jobId}-out`, '.mp4');
+
+      try {
+        await fs.promises.writeFile(inPath, bodyBuffer);
+      } catch (err: any) {
+        await removeTempFiles([inPath]);
+        res.status(500).json({ error: err?.message || 'Failed to buffer video for compression.' });
+        return;
+      }
+
+      const job: AsyncVideoCompressJob = {
+        id: jobId,
+        ownerId,
+        status: 'queued',
+        progress: 2,
+        phase: 'Inspecting video stream...',
+        processedSeconds: 0,
+        totalSeconds: 10,
+        originalSize: bodyBuffer.length,
+        inputPath: inPath,
+        outputPath: outPath,
+        filename: `compressed_${preset}_${Date.now()}.mp4`,
+        expiresAt: Date.now() + 20 * 60 * 1000,
+      };
+      cleanupTempJobStores();
+      asyncVideoCompressJobs.set(jobId, job);
+
+      res.status(202).json({
+        jobId,
+        status: 'queued',
+        progress: 2,
+        phase: job.phase,
+      });
+
+      void (async () => {
+        try {
+          job.status = 'processing';
+          job.progress = 5;
+          const probe = await runFfprobe(inPath);
+          const plan = buildFastCompressPlan(
+            preset,
+            job.originalSize,
+            probe,
+            resolutionScale,
+            includeAudio,
+            targetBitrateMbps,
+            fps
+          );
+          job.totalSeconds = plan.durationSec;
+          job.phase = 'Fast-encoding H.264 MP4...';
+
+          await runFfmpegWithProgress(
+            plan.buildEncodeArgs(inPath, outPath, plan.crf, plan.targetVideoKbps, false),
+            plan.durationSec,
+            (pct, procSec) => {
+              job.progress = Math.max(5, Math.min(96, pct));
+              job.processedSeconds = procSec;
+              job.phase = `Compressing H.264 MP4 (${Math.round(procSec)}s / ${Math.round(plan.durationSec)}s)...`;
+            },
+            240000
+          );
+
+          let outStat = await fs.promises.stat(outPath);
+          if (outStat.size >= job.originalSize * 0.98 && job.originalSize > 16384) {
+            job.phase = 'Fine-tuning target bitrate...';
+            const tighterKbps = Math.max(40, Math.round(plan.targetVideoKbps * 0.72));
+            await runFfmpegWithProgress(
+              plan.buildEncodeArgs(inPath, outPath, Math.min(28, plan.crf + 3), tighterKbps, true),
+              plan.durationSec,
+              (pct, procSec) => {
+                job.progress = Math.max(80, Math.min(98, 70 + Math.round(pct * 0.28)));
+                job.processedSeconds = procSec;
+              },
+              240000
+            );
+            outStat = await fs.promises.stat(outPath);
+          }
+
+          await removeTempFiles([inPath]);
+          job.compressedSize = outStat.size;
+          job.status = 'completed';
+          job.progress = 100;
+          job.processedSeconds = plan.durationSec;
+          job.phase = 'Compression complete!';
+          job.expiresAt = Date.now() + 20 * 60 * 1000;
+          const access = signOutputAccessToken(jobId, ownerId, 20 * 60 * 1000);
+          job.downloadUrl = `/api/media/compress-video/download/${encodeURIComponent(jobId)}?access=${encodeURIComponent(access)}&download=1`;
+
+          serverStats.totalJobsProcessed += 1;
+          serverStats.totalBytesSaved += Math.max(0, job.originalSize - outStat.size);
+          serverStats.recentJobs.unshift({
+            id: `srv-${Date.now().toString().slice(-4)}`,
+            type: 'video-compress',
+            name: job.filename,
+            status: 'completed',
+            inputSize: job.originalSize,
+            outputSize: outStat.size,
+            createdAt: Date.now(),
+          });
+        } catch (err: any) {
+          await removeTempFiles([inPath, outPath]);
+          job.status = 'failed';
+          job.progress = 0;
+          job.phase = 'Compression failed';
+          job.error = err?.message || 'Failed to compress video.';
+          console.error('Async Server Video Compression Error:', job.error);
+        }
+      })();
+    }
+  );
+
+  app.get('/api/media/compress-video/status/:jobId', requireUserOrAdminAuth, (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId || '').trim();
+    const job = asyncVideoCompressJobs.get(jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Compression job not found or expired.' });
+      return;
+    }
+    const caller = (req as RequestWithSession).verifiedSession;
+    if (caller?.role !== 'admin' && caller?.sub !== job.ownerId) {
+      res.status(403).json({ error: 'Access denied for this compression job.' });
+      return;
+    }
+    res.json({
+      jobId: job.id,
+      status: job.status,
+      progress: job.progress,
+      phase: job.phase,
+      processedSeconds: job.processedSeconds,
+      totalSeconds: job.totalSeconds,
+      originalSize: job.originalSize,
+      compressedSize: job.compressedSize,
+      filename: job.filename,
+      downloadUrl: job.downloadUrl,
+      error: job.error,
+    });
+  });
+
+  app.get('/api/media/compress-video/download/:jobId', async (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId || '').trim();
+    const job = asyncVideoCompressJobs.get(jobId);
+    if (!job || job.status !== 'completed' || !fs.existsSync(job.outputPath)) {
+      res.status(404).json({ error: 'Compressed video file not found or expired.' });
+      return;
+    }
+    if (!(await authorizeJobAssetAccess(req, res, jobId, job.ownerId))) {
+      return;
+    }
+    const stat = await fs.promises.stat(job.outputPath);
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Content-Disposition', `attachment; filename="${job.filename}"`);
+    res.setHeader('X-Original-Size', String(job.originalSize));
+    res.setHeader('X-Compressed-Size', String(stat.size));
+    res.setHeader('X-Video-Duration', String(job.totalSeconds));
+    res.setHeader('Cache-Control', 'no-store');
+    const stream = fs.createReadStream(job.outputPath);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Failed to stream compressed video.' });
+      }
+    });
+    stream.pipe(res);
+  });
+
+  // Legacy synchronous endpoint kept for compatibility (now using fast presets & threads)
   app.post(
     '/api/media/compress-video',
     requireUserOrAdminAuth,
@@ -2427,99 +2953,29 @@ async function startServer() {
 
         await fs.promises.writeFile(inPath, bodyBuffer);
         const probe = await runFfprobe(inPath);
-
         const inputSize = bodyBuffer.length;
-        const durationSec = Math.max(0.5, probe.durationSec);
-        const sourceTotalBps = Math.max(
-          100000,
-          probe.bitRateBps > 0 ? probe.bitRateBps : Math.round((inputSize * 8) / durationSec)
+        const plan = buildFastCompressPlan(
+          preset,
+          inputSize,
+          probe,
+          resolutionScale,
+          includeAudio,
+          targetBitrateMbps,
+          fps
         );
 
-        // Determine compression ratio & perceptual CRF based on selected preset
-        // Always strictly smaller than source bitrate while preserving crisp visual detail
-        let ratio = 0.54;
-        let crf = 22;
-        let ffmpegPreset = 'medium';
-
-        if (preset === 'high') {
-          ratio = 0.72;
-          crf = 20;
-          ffmpegPreset = 'medium';
-        } else if (preset === 'small') {
-          ratio = 0.36;
-          crf = 25;
-          ffmpegPreset = 'medium';
-        } else if (preset === 'social') {
-          ratio = 0.60;
-          crf = 21;
-          ffmpegPreset = 'fast';
-        } else if (preset === 'custom' && targetBitrateMbps > 0) {
-          const requestedBps = targetBitrateMbps * 1_000_000;
-          ratio = Math.min(0.82, Math.max(0.18, requestedBps / sourceTotalBps));
-          crf = ratio > 0.65 ? 20 : ratio > 0.45 ? 22 : 25;
-          ffmpegPreset = 'medium';
-        }
-
-        const audioBps =
-          includeAudio && probe.hasAudio
-            ? Math.min(128000, Math.max(48000, Math.round(sourceTotalBps * 0.14)))
-            : 0;
-        const targetTotalBps = Math.max(70000, Math.round(sourceTotalBps * ratio));
-        const targetVideoBps = Math.max(45000, targetTotalBps - audioBps);
-        const targetVideoKbps = Math.max(45, Math.round(targetVideoBps / 1000));
-        const audioKbps = Math.max(48, Math.round(audioBps / 1000));
-
-        const vfParts: string[] = [];
-        if (resolutionScale < 0.99) {
-          const scaledW = Math.max(160, Math.round((probe.width * resolutionScale) / 2) * 2);
-          const scaledH = Math.max(120, Math.round((probe.height * resolutionScale) / 2) * 2);
-          vfParts.push(`scale=${scaledW}:${scaledH}:flags=lanczos`);
-        } else if (probe.width % 2 !== 0 || probe.height % 2 !== 0) {
-          const evenW = Math.round(probe.width / 2) * 2;
-          const evenH = Math.round(probe.height / 2) * 2;
-          vfParts.push(`scale=${evenW}:${evenH}:flags=lanczos`);
-        }
-        vfParts.push('setsar=1', 'format=yuv420p');
-
-        const buildEncodeArgs = (crfVal: number, maxKbps: number, forceAbr: boolean): string[] => {
-          const args = [
-            '-y',
-            '-i', inPath,
-            '-vf', vfParts.join(','),
-            ...(fps > 0 ? ['-r', String(fps)] : []),
-            '-c:v', 'libx264',
-            '-preset', ffmpegPreset,
-            '-profile:v', 'high',
-          ];
-          if (forceAbr) {
-            args.push(
-              '-b:v', `${Math.max(40, Math.round(maxKbps * 0.85))}k`,
-              '-maxrate', `${maxKbps}k`,
-              '-bufsize', `${maxKbps * 2}k`
-            );
-          } else {
-            args.push(
-              '-crf', String(crfVal),
-              '-maxrate', `${maxKbps}k`,
-              '-bufsize', `${maxKbps * 2}k`
-            );
-          }
-          if (includeAudio && probe.hasAudio) {
-            args.push('-c:a', 'aac', '-b:a', `${audioKbps}k`);
-          } else {
-            args.push('-an');
-          }
-          args.push('-movflags', '+faststart', '-f', 'mp4', outPath);
-          return args;
-        };
-
-        await runFfmpeg(buildEncodeArgs(crf, targetVideoKbps, false), 240000);
+        await runFfmpeg(
+          plan.buildEncodeArgs(inPath, outPath, plan.crf, plan.targetVideoKbps, false),
+          240000
+        );
         let outStat = await fs.promises.stat(outPath);
 
-        // Size Guard: ensure output is strictly smaller than uploaded video
-        if (outStat.size >= inputSize * 0.96) {
-          const tighterVideoKbps = Math.max(40, Math.round(targetVideoKbps * 0.72));
-          await runFfmpeg(buildEncodeArgs(Math.min(28, crf + 3), tighterVideoKbps, true), 240000);
+        if (outStat.size >= inputSize * 0.98 && inputSize > 16384) {
+          const tighterVideoKbps = Math.max(40, Math.round(plan.targetVideoKbps * 0.72));
+          await runFfmpeg(
+            plan.buildEncodeArgs(inPath, outPath, Math.min(28, plan.crf + 3), tighterVideoKbps, true),
+            240000
+          );
           outStat = await fs.promises.stat(outPath);
         }
 
@@ -2538,9 +2994,10 @@ async function startServer() {
 
         res.setHeader('Content-Type', 'video/mp4');
         res.setHeader('Content-Length', String(compressedBytes.length));
+        res.setHeader('Content-Disposition', `attachment; filename="compressed_${preset}.mp4"`);
         res.setHeader('X-Original-Size', String(inputSize));
         res.setHeader('X-Compressed-Size', String(compressedBytes.length));
-        res.setHeader('X-Video-Duration', String(durationSec));
+        res.setHeader('X-Video-Duration', String(plan.durationSec));
         res.setHeader('Cache-Control', 'no-store');
         res.send(compressedBytes);
       } catch (err: any) {
@@ -2554,115 +3011,126 @@ async function startServer() {
   );
 
   // ============================================================================
-  // 4. SOCIAL MEDIA VIDEO RESIZER API (ANY ASPECT RATIO + BLUR/COVER/CONTAIN)
+  // 4. SOCIAL MEDIA VIDEO RESIZER API (RAW BINARY OR BASE64 + BLUR/COVER/CONTAIN)
   // ============================================================================
-  app.post('/api/media/resize-video', requireUserOrAdminAuth, aiMediaRateLimiter, async (req: Request, res: Response) => {
-    const {
-      videoBase64,
-      width,
-      height,
-      fitMode = 'blur',
-      bgColor = '#000000',
-    } = req.body || {};
+  app.post(
+    '/api/media/resize-video',
+    requireUserOrAdminAuth,
+    aiMediaRateLimiter,
+    express.raw({ type: (r) => !String(r.headers['content-type'] || '').toLowerCase().includes('application/json'), limit: '300mb' }),
+    async (req: Request, res: Response) => {
+      const isRawBinary = Buffer.isBuffer(req.body);
+      const rawBody = req.body || {};
+      const width = isRawBinary ? req.query.width : rawBody.width;
+      const height = isRawBinary ? req.query.height : rawBody.height;
+      const fitMode = String((isRawBinary ? req.query.fitMode : rawBody.fitMode) || 'blur');
+      const bgColor = String((isRawBinary ? req.query.bgColor : rawBody.bgColor) || '#000000');
+      const videoBase64 = !isRawBinary ? rawBody.videoBase64 : undefined;
 
-    if (!videoBase64 || typeof videoBase64 !== 'string') {
-      res.status(400).json({ error: 'Missing video data to resize.' });
-      return;
-    }
-
-    // Validate dimensions (must be even integers between 120 and 3840)
-    const rawW = Number(width);
-    const rawH = Number(height);
-    if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW < 120 || rawH < 120 || rawW > 3840 || rawH > 3840) {
-      res.status(400).json({ error: 'Target dimensions must be between 120px and 3840px.' });
-      return;
-    }
-    const targetW = Math.round(rawW / 2) * 2;
-    const targetH = Math.round(rawH / 2) * 2;
-
-    // Validate hex color strictly to prevent filter injection
-    const safeHex = /^#[0-9A-Fa-f]{6}$/.test(String(bgColor))
-      ? String(bgColor).slice(1)
-      : '000000';
-
-    const allowedFitModes = ['blur', 'cover', 'contain'];
-    const safeFitMode = allowedFitModes.includes(fitMode) ? fitMode : 'blur';
-
-    const tempFiles: string[] = [];
-
-    try {
-      const base64Data = videoBase64.includes(',') ? videoBase64.split(',')[1] : videoBase64;
-      const inputBuffer = Buffer.from(base64Data, 'base64');
-      if (inputBuffer.length < 100 || inputBuffer.length > 60 * 1024 * 1024) {
-        res.status(400).json({ error: 'Video file size must be under 60MB for instant server resize.' });
+      // Validate dimensions (must be even integers between 120 and 3840)
+      const rawW = Number(width);
+      const rawH = Number(height);
+      if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW < 120 || rawH < 120 || rawW > 3840 || rawH > 3840) {
+        res.status(400).json({ error: 'Target dimensions must be between 120px and 3840px.' });
         return;
       }
+      const targetW = Math.round(rawW / 2) * 2;
+      const targetH = Math.round(rawH / 2) * 2;
 
-      const inVideoPath = createConfinedTempPath('resize-in', '.mp4');
-      const outVideoPath = createConfinedTempPath('resize-out', '.mp4');
-      tempFiles.push(inVideoPath, outVideoPath);
+      const safeHex = /^#[0-9A-Fa-f]{6}$/.test(bgColor) ? bgColor.slice(1) : '000000';
+      const safeFitMode = ['blur', 'cover', 'contain'].includes(fitMode) ? fitMode : 'blur';
 
-      await fs.promises.writeFile(inVideoPath, inputBuffer);
+      const tempFiles: string[] = [];
 
-      let filterArgs: string[];
-      if (safeFitMode === 'cover') {
-        filterArgs = [
-          '-vf',
-          `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase,crop=${targetW}:${targetH},setsar=1,format=yuv420p`,
-        ];
-      } else if (safeFitMode === 'contain') {
-        filterArgs = [
-          '-vf',
-          `scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:color=0x${safeHex},setsar=1,format=yuv420p`,
-        ];
-      } else {
-        // Blur background fill
-        filterArgs = [
-          '-filter_complex',
-          `[0:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=increase,crop=${targetW}:${targetH},boxblur=20:4,eq=brightness=-0.12[bg];[0:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[vout]`,
-          '-map', '[vout]',
-          '-map', '0:a?',
-        ];
+      try {
+        let inputBuffer: Buffer;
+        if (isRawBinary) {
+          inputBuffer = req.body as Buffer;
+        } else {
+          if (!videoBase64 || typeof videoBase64 !== 'string') {
+            res.status(400).json({ error: 'Missing video data to resize.' });
+            return;
+          }
+          const base64Data = videoBase64.includes(',') ? videoBase64.split(',')[1] : videoBase64;
+          inputBuffer = Buffer.from(base64Data, 'base64');
+        }
+
+        const allowedMB = await getAllowedVideoUploadMB((req as RequestWithSession).verifiedSession);
+        const maxBytes = Math.min(allowedMB, 300) * 1024 * 1024;
+        if (inputBuffer.length < 100 || inputBuffer.length > maxBytes) {
+          res.status(400).json({ error: `Video file size must be under ${Math.min(allowedMB, 300)}MB for instant server resize.` });
+          return;
+        }
+
+        const inVideoPath = createConfinedTempPath('resize-in', '.mp4');
+        const outVideoPath = createConfinedTempPath('resize-out', '.mp4');
+        tempFiles.push(inVideoPath, outVideoPath);
+
+        await fs.promises.writeFile(inVideoPath, inputBuffer);
+
+        let filterArgs: string[];
+        if (safeFitMode === 'cover') {
+          filterArgs = [
+            '-vf',
+            `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase,crop=${targetW}:${targetH},setsar=1,format=yuv420p`,
+          ];
+        } else if (safeFitMode === 'contain') {
+          filterArgs = [
+            '-vf',
+            `scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:color=0x${safeHex},setsar=1,format=yuv420p`,
+          ];
+        } else {
+          // Fast blur background: downscale first before boxblur so CPU cost is minimal
+          filterArgs = [
+            '-filter_complex',
+            `[0:v]scale=320:-2,boxblur=10:2,eq=brightness=-0.12,scale=${targetW}:${targetH}:force_original_aspect_ratio=increase,crop=${targetW}:${targetH}[bg];[0:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[vout]`,
+            '-map', '[vout]',
+            '-map', '0:a?',
+          ];
+        }
+
+        await runFfmpeg([
+          '-y',
+          '-threads', '0',
+          '-i', inVideoPath,
+          ...filterArgs,
+          '-c:v', 'libx264',
+          '-preset', 'ultrafast',
+          '-crf', '23',
+          '-pix_fmt', 'yuv420p',
+          '-c:a', 'aac',
+          '-b:a', '128k',
+          '-movflags', '+faststart',
+          outVideoPath,
+        ]);
+
+        const resizedBytes = await fs.promises.readFile(outVideoPath);
+        const outFilename = `social_${targetW}x${targetH}_${safeFitMode}.mp4`;
+        serverStats.totalJobsProcessed += 1;
+        serverStats.recentJobs.unshift({
+          id: `srv-${Date.now().toString().slice(-4)}`,
+          type: 'social-resize',
+          name: outFilename,
+          status: 'completed',
+          inputSize: inputBuffer.length,
+          outputSize: resizedBytes.length,
+          createdAt: Date.now(),
+        });
+
+        res.setHeader('Content-Type', 'video/mp4');
+        res.setHeader('Content-Length', String(resizedBytes.length));
+        res.setHeader('Content-Disposition', `attachment; filename="${outFilename}"`);
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(resizedBytes);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to resize video';
+        console.error('Social Video Resize Error:', msg);
+        res.status(500).json({ error: msg });
+      } finally {
+        await removeTempFiles(tempFiles);
       }
-
-      await runFfmpeg([
-        '-y',
-        '-i', inVideoPath,
-        ...filterArgs,
-        '-c:v', 'libx264',
-        '-preset', 'ultrafast',
-        '-crf', '23',
-        '-pix_fmt', 'yuv420p',
-        '-c:a', 'aac',
-        '-b:a', '128k',
-        '-movflags', '+faststart',
-        outVideoPath,
-      ]);
-
-      const resizedBytes = await fs.promises.readFile(outVideoPath);
-      serverStats.totalJobsProcessed += 1;
-      serverStats.recentJobs.unshift({
-        id: `srv-${Date.now().toString().slice(-4)}`,
-        type: 'social-resize',
-        name: `social_${targetW}x${targetH}_${safeFitMode}.mp4`,
-        status: 'completed',
-        inputSize: inputBuffer.length,
-        outputSize: resizedBytes.length,
-        createdAt: Date.now(),
-      });
-
-      res.setHeader('Content-Type', 'video/mp4');
-      res.setHeader('Content-Length', String(resizedBytes.length));
-      res.setHeader('Cache-Control', 'no-store');
-      res.send(resizedBytes);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to resize video';
-      console.error('Social Video Resize Error:', msg);
-      res.status(500).json({ error: msg });
-    } finally {
-      await removeTempFiles(tempFiles);
     }
-  });
+  );
 
   // ============================================================================
   // 5. SEO ROBOTS.TXT & SITEMAP.XML
@@ -2725,12 +3193,34 @@ async function startServer() {
     const distPath = path.resolve(process.cwd(), 'dist');
     const distIndexPath = path.join(distPath, 'index.html');
     if (fs.existsSync(distIndexPath)) {
-      app.use(express.static(distPath));
+      const distAssetsPath = path.join(distPath, 'assets');
+      if (fs.existsSync(distAssetsPath)) {
+        app.use(
+          '/assets',
+          express.static(distAssetsPath, {
+            maxAge: '1y',
+            immutable: true,
+            etag: true,
+          })
+        );
+      }
+      app.use(
+        express.static(distPath, {
+          maxAge: '1h',
+          etag: true,
+          setHeaders: (res, filePath) => {
+            if (filePath.endsWith('index.html')) {
+              res.setHeader('Cache-Control', 'no-cache');
+            }
+          },
+        })
+      );
       app.get('*all', (req: Request, res: Response) => {
         if (req.path.startsWith('/api/')) {
           res.status(404).json({ error: 'API route not found.' });
           return;
         }
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(distIndexPath);
       });
     } else {

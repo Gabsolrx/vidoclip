@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { ToolId, MediaJob } from '../types/media';
 import { deleteMediaBlob, clearAllMediaBlobs } from '../services/mediaStorage';
-import { apiFetch, setCsrfToken } from '../config/api';
+import { apiFetch, fetchPlatformConfigCached, setCsrfToken } from '../config/api';
 
 export interface ToastMessage {
   id: string;
@@ -124,16 +124,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Load persisted platform config (including freeMaxVideoUploadMB up to 1000 MB) from backend
   useEffect(() => {
-    apiFetch('/api/platform/config')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data?.limits?.freeMaxVideoUploadMB) {
-          setFreeMaxVideoUploadMB(data.limits.freeMaxVideoUploadMB);
-        }
-      })
-      .catch(() => {
-        // Ignore config fetch failure
-      });
+    void fetchPlatformConfigCached().then((data) => {
+      if (data?.limits?.freeMaxVideoUploadMB) {
+        setFreeMaxVideoUploadMB(data.limits.freeMaxVideoUploadMB);
+      }
+    });
   }, []);
 
   const refreshSession = useCallback(async () => {

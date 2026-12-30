@@ -21,7 +21,7 @@ import {
   hasNativePublisherScript,
   normalizeAdsterraMode,
 } from '../config/adsterra';
-import { apiFetch } from '../config/api';
+import { apiFetch, fetchPlatformConfigCached } from '../config/api';
 
 interface UpdateAdSettingsInput {
   mode?: AdsterraMode;
@@ -144,32 +144,34 @@ export const AdsterraProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }));
   }, []);
 
-  const refreshAdSettings = useCallback(async () => {
-    try {
-      const res = await apiFetch('/api/platform/config');
-      if (!res.ok) return;
-      const cfg = (await res.json().catch(() => null)) as {
-        advertising?: AdsterraServerSettings;
-      } | null;
-      if (cfg?.advertising) {
-        applyServerAdSettings(cfg.advertising);
-      } else {
-        setServerSettings(null);
+  const refreshAdSettings = useCallback(
+    async (forceRefresh: boolean = true) => {
+      try {
+        const cfg = (await fetchPlatformConfigCached(forceRefresh)) as {
+          advertising?: AdsterraServerSettings;
+        } | null;
+        if (!cfg) return;
+        if (cfg.advertising) {
+          applyServerAdSettings(cfg.advertising);
+        } else {
+          setServerSettings(null);
+        }
+      } catch {
+        // Fall back safely to Vite env defaults (TEST mode & disabled if unset)
       }
-    } catch {
-      // Fall back safely to Vite env defaults (TEST mode & disabled if unset)
-    }
-  }, [applyServerAdSettings]);
+    },
+    [applyServerAdSettings]
+  );
 
   useEffect(() => {
-    void refreshAdSettings();
+    void refreshAdSettings(false);
 
     const handleSync = () => {
-      void refreshAdSettings();
+      void refreshAdSettings(true);
     };
     const handleStorage = (e: StorageEvent) => {
       if (e.key === AD_SYNC_PING_KEY) {
-        void refreshAdSettings();
+        void refreshAdSettings(true);
       }
     };
 

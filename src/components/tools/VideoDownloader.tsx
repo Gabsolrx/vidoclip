@@ -18,8 +18,8 @@ import { formatBytes } from '../../services/videoProcessor';
 import {
   saveMediaBlob,
   getMediaBlob,
-  saveBlobToPhoneGallery,
-  triggerBlobDownload,
+  saveFileToPhoneGallery,
+  triggerReliableDownload,
 } from '../../services/mediaStorage';
 
 interface ActiveDownloadState {
@@ -32,6 +32,7 @@ interface ActiveDownloadState {
   filename: string;
   blobUrl?: string;
   blob?: Blob;
+  serverUrl?: string;
   mimeType?: string;
   errorMessage?: string;
 }
@@ -176,50 +177,67 @@ export const VideoDownloader: React.FC = () => {
     }
   };
 
-  const triggerDeviceSave = (blobUrl: string, filename: string) => {
-    const link = document.createElement('a');
-    link.href = blobUrl;
-    link.download = filename;
-    link.style.display = 'none';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  const triggerDeviceSave = async (
+    blob: Blob | undefined,
+    serverUrl: string | undefined,
+    filename: string,
+    mimeType?: string
+  ) => {
+    const ok = await triggerReliableDownload({
+      blob,
+      serverUrl,
+      filename,
+      mimeType,
+    });
+    if (!ok) {
+      addToast('error', 'Download Failed', 'Unable to access file for saving.');
+    }
   };
 
   const handleShareToGallery = async (dl: ActiveDownloadState) => {
-    if (!dl.blob) return;
+    if (!dl.blob && !dl.serverUrl) return;
     try {
-      const result = await saveBlobToPhoneGallery(dl.blob, dl.filename, analysisResult?.title || 'Saved Video');
+      const result = await saveFileToPhoneGallery({
+        blob: dl.blob,
+        serverUrl: dl.serverUrl,
+        filename: dl.filename,
+        title: analysisResult?.title || 'Saved Video',
+      });
       if (result === 'shared') {
         addToast('success', 'Ready for Phone Gallery', 'Tap "Save Video" in the share menu to add it to your Gallery.');
       } else {
         addToast('success', 'Saved to Downloads', 'Your file is saved in your Downloads folder and indexed by your Gallery.');
       }
     } catch (err: any) {
-      if (err?.name !== 'AbortError' && dl.blobUrl) {
-        triggerDeviceSave(dl.blobUrl, dl.filename);
+      if (err?.name !== 'AbortError') {
+        addToast('error', 'Save to Gallery Failed', err?.message || 'Unable to save video to gallery.');
       }
     }
   };
 
-  const handleSavedItemToGallery = async (jobId: string, fallbackName: string) => {
+  const handleSavedItemToGallery = async (jobId: string, fallbackName: string, fallbackUrl?: string) => {
     const media = savedMediaMap[jobId];
-    if (!media?.blob) {
+    if (!media?.blob && !fallbackUrl) {
       addToast('warning', 'File not cached locally', 'Please re-download from the link above to save again.');
       return;
     }
     try {
-      const outcome = await saveBlobToPhoneGallery(media.blob, media.filename || fallbackName, fallbackName);
+      const outcome = await saveFileToPhoneGallery({
+        blob: media?.blob,
+        serverUrl: fallbackUrl,
+        filename: media?.filename || fallbackName,
+        title: fallbackName,
+      });
       addToast(
         'success',
         outcome === 'shared' ? 'Ready for Phone Gallery' : 'Saved to Device Downloads',
         outcome === 'shared'
           ? 'Tap "Save Video" in the share sheet to add to your Phone Gallery.'
-          : `${media.filename || fallbackName} saved to your device Downloads folder.`
+          : `${media?.filename || fallbackName} saved to your device Downloads folder.`
       );
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
-        triggerBlobDownload(media.blob, media.filename || fallbackName);
+        addToast('error', 'Save to Gallery Failed', err?.message || 'Unable to save file to gallery.');
       }
     }
   };
@@ -320,8 +338,8 @@ export const VideoDownloader: React.FC = () => {
     const filename = buildSafeDownloadName(analysisResult?.title || 'vidoclip_video', stream.quality, ext);
 
     const existing = downloads[streamKey];
-    if (existing?.status === 'completed' && existing.blobUrl) {
-      triggerDeviceSave(existing.blobUrl, existing.filename);
+    if (existing?.status === 'completed' && (existing.blob || existing.serverUrl)) {
+      await triggerDeviceSave(existing.blob, existing.serverUrl, existing.filename, existing.mimeType);
       addToast('success', 'Saving to device', `Saved ${existing.filename} to your Downloads folder.`);
       return;
     }
@@ -380,7 +398,7 @@ export const VideoDownloader: React.FC = () => {
       if (!response.body) {
         const blob = await response.blob();
         const blobUrl = URL.createObjectURL(blob);
-        triggerDeviceSave(blobUrl, finalFilename);
+        void triggerDeviceSave(blob, stream.url, finalFilename, contentType);
         const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         await saveMediaBlob(jobId, blob, {
           filename: finalFilename,
@@ -404,6 +422,7 @@ export const VideoDownloader: React.FC = () => {
             filename: finalFilename,
             blobUrl,
             blob,
+            serverUrl: stream.url,
             mimeType: contentType,
           },
         }));
@@ -413,7 +432,7 @@ export const VideoDownloader: React.FC = () => {
           type: 'video_download',
           originalSize: blob.size,
           mimeType: contentType,
-          downloadUrl: blobUrl,
+          downloadUrl: stream.url.startsWith('/api/') ? stream.url : blobUrl,
           thumbnail: analysisResult?.thumbnail,
           status: 'completed',
         });
@@ -495,7 +514,7 @@ export const VideoDownloader: React.FC = () => {
         [jobId]: { url: blobUrl, blob, mimeType: contentType, filename: finalFilename },
       }));
 
-      triggerDeviceSave(blobUrl, finalFilename);
+      void triggerDeviceSave(blob, stream.url, finalFilename, contentType);
 
       setDownloads((prev) => ({
         ...prev,
@@ -509,6 +528,7 @@ export const VideoDownloader: React.FC = () => {
           filename: finalFilename,
           blobUrl,
           blob,
+          serverUrl: stream.url,
           mimeType: contentType,
         },
       }));
@@ -519,7 +539,7 @@ export const VideoDownloader: React.FC = () => {
         type: 'video_download',
         originalSize: blob.size,
         mimeType: contentType,
-        downloadUrl: blobUrl,
+        downloadUrl: stream.url.startsWith('/api/') ? stream.url : blobUrl,
         thumbnail: analysisResult?.thumbnail,
         status: 'completed',
       });
@@ -728,7 +748,7 @@ export const VideoDownloader: React.FC = () => {
                               <>
                                 <button
                                   type="button"
-                                  onClick={() => dl.blobUrl && triggerDeviceSave(dl.blobUrl, dl.filename)}
+                                  onClick={() => triggerDeviceSave(dl.blob, dl.serverUrl, dl.filename, dl.mimeType)}
                                   className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
                                 >
                                   <Download className="w-3.5 h-3.5" />
@@ -987,12 +1007,18 @@ export const VideoDownloader: React.FC = () => {
                   <div className="flex items-center gap-2 pt-2 border-t border-white/10">
                     <button
                       type="button"
-                      onClick={() => {
+                      onClick={async () => {
                         if (saved?.blob) {
-                          triggerBlobDownload(saved.blob, saved.filename || job.name);
-                          addToast('success', 'Saved to Downloads', `${job.name} saved to your device.`);
+                          const ok = await triggerReliableDownload({
+                            blob: saved.blob,
+                            serverUrl: job.downloadUrl,
+                            filename: saved.filename || job.name,
+                            mimeType: saved.mimeType || job.mimeType,
+                          });
+                          if (ok) addToast('success', 'Saved to Downloads', `${job.name} saved to your device.`);
+                          else addToast('error', 'Download Failed', 'Unable to save video.');
                         } else if (playbackUrl) {
-                          triggerDeviceSave(playbackUrl, job.name);
+                          await triggerDeviceSave(undefined, playbackUrl, job.name, job.mimeType);
                         } else {
                           addToast('warning', 'Cached file expired', 'Please re-download from the link above.');
                         }
@@ -1003,7 +1029,7 @@ export const VideoDownloader: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleSavedItemToGallery(job.id, job.name)}
+                      onClick={() => handleSavedItemToGallery(job.id, job.name, job.downloadUrl)}
                       className="flex-1 py-2 px-3 rounded-lg bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white text-xs font-semibold transition-opacity whitespace-nowrap cursor-pointer"
                     >
                       Save to Gallery

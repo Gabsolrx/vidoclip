@@ -3,8 +3,8 @@ import { useApp } from '../../context/AppContext';
 import { formatBytes } from '../../services/videoProcessor';
 import {
   getMediaBlob,
-  saveBlobToPhoneGallery,
-  triggerBlobDownload,
+  saveFileToPhoneGallery,
+  triggerReliableDownload,
 } from '../../services/mediaStorage';
 
 interface HydratedMediaEntry {
@@ -45,34 +45,36 @@ export const ProjectsPage: React.FC = () => {
     };
   }, [jobs.length]);
 
-  const handleSaveToDevice = (jobId: string, fallbackName: string, fallbackUrl?: string) => {
+  const handleSaveToDevice = async (jobId: string, fallbackName: string, fallbackUrl?: string) => {
     const entry = mediaMap[jobId];
-    if (entry?.blob) {
-      triggerBlobDownload(entry.blob, entry.filename || fallbackName);
+    const ok = await triggerReliableDownload({
+      blob: entry?.blob,
+      dataUrl: fallbackUrl?.startsWith('data:') ? fallbackUrl : undefined,
+      serverUrl: fallbackUrl && !fallbackUrl.startsWith('data:') && !fallbackUrl.startsWith('blob:') ? fallbackUrl : undefined,
+      filename: entry?.filename || fallbackName,
+      mimeType: entry?.mimeType,
+    });
+    if (ok) {
       addToast('success', 'Saved to Device Downloads', fallbackName);
-      return;
-    }
-    if (fallbackUrl && !fallbackUrl.startsWith('blob:')) {
-      const a = document.createElement('a');
-      a.href = fallbackUrl;
-      a.download = fallbackName;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      addToast('success', 'Saved to Device', fallbackName);
       return;
     }
     addToast('warning', 'Cached media unavailable', 'Please regenerate or re-download this item.');
   };
 
-  const handleSaveToGallery = async (jobId: string, fallbackName: string) => {
+  const handleSaveToGallery = async (jobId: string, fallbackName: string, fallbackUrl?: string) => {
     const entry = mediaMap[jobId];
-    if (!entry?.blob) {
+    if (!entry?.blob && !fallbackUrl) {
       addToast('warning', 'Cached media unavailable', 'Please regenerate or re-download this item.');
       return;
     }
     try {
-      const res = await saveBlobToPhoneGallery(entry.blob, entry.filename || fallbackName, fallbackName);
+      const res = await saveFileToPhoneGallery({
+        blob: entry?.blob,
+        dataUrl: fallbackUrl?.startsWith('data:') ? fallbackUrl : undefined,
+        serverUrl: fallbackUrl && !fallbackUrl.startsWith('data:') && !fallbackUrl.startsWith('blob:') ? fallbackUrl : undefined,
+        filename: entry?.filename || fallbackName,
+        title: fallbackName,
+      });
       addToast(
         'success',
         res === 'shared' ? 'Ready for Phone Gallery' : 'Saved to Downloads / Gallery',
@@ -82,7 +84,7 @@ export const ProjectsPage: React.FC = () => {
       );
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
-        triggerBlobDownload(entry.blob, entry.filename || fallbackName);
+        addToast('error', 'Save to Gallery Failed', err?.message || 'Unable to save file to gallery.');
       }
     }
   };
@@ -218,10 +220,10 @@ export const ProjectsPage: React.FC = () => {
                     >
                       Download
                     </button>
-                    {entry?.blob && (
+                    {(entry?.blob || (job.downloadUrl && !job.downloadUrl.startsWith('blob:'))) && (
                       <button
                         type="button"
-                        onClick={() => handleSaveToGallery(job.id, job.name)}
+                        onClick={() => handleSaveToGallery(job.id, job.name, job.downloadUrl)}
                         className="py-2 px-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white font-bold text-xs transition cursor-pointer"
                       >
                         Save to Gallery

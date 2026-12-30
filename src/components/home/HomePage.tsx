@@ -4,9 +4,9 @@ import { ToolId } from '../../types/media';
 import { TOOL_CATEGORIES, TOOL_REGISTRY, ToolCategory, PlatformTool } from '../../services/toolRegistry';
 import { formatBytes } from '../../services/videoProcessor';
 import { downloadMediaJob } from '../../services/mediaStorage';
-import socialDownloaderImg from '../../assets/images/social_video_downloader_1796246235237.jpg';
-import aiVideoGenImg from '../../assets/images/ai_video_generator_1796244203662.jpg';
-import aiImageToVideoImg from '../../assets/images/ai_image_to_video_1796244203449.jpg';
+import socialDownloaderImg from '../../assets/images/social_video_downloader_1796246235237.webp';
+import aiVideoGenImg from '../../assets/images/ai_video_generator_1796244203662.webp';
+import aiImageToVideoImg from '../../assets/images/ai_image_to_video_1796244203449.webp';
 import { AdsterraPlacement } from '../ads/AdsterraManager';
 
 export const HomePage: React.FC = () => {
@@ -64,6 +64,8 @@ export const HomePage: React.FC = () => {
           <img
             src="/assets/aistudio/strip_background.png"
             alt="Vidoclip strip background"
+            fetchPriority="high"
+            decoding="async"
             className="w-full h-full object-cover object-top opacity-95 pointer-events-none"
           />
         </picture>
@@ -281,6 +283,10 @@ export const HomePage: React.FC = () => {
                   <img
                     src={socialDownloaderImg}
                     alt="Social Media Video Downloader - 4K Ultra HD Video & Audio"
+                    width={768}
+                    height={428}
+                    loading="lazy"
+                    decoding="async"
                     className="w-full h-full object-cover opacity-90"
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/20" />
@@ -317,6 +323,10 @@ export const HomePage: React.FC = () => {
                   <img
                     src={aiVideoGenImg}
                     alt="AI Video Generator - Text Prompt to Video"
+                    width={768}
+                    height={428}
+                    loading="lazy"
+                    decoding="async"
                     className="w-full h-full object-cover opacity-90"
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/20" />
@@ -352,6 +362,10 @@ export const HomePage: React.FC = () => {
                   <img
                     src={aiImageToVideoImg}
                     alt="AI Image to Video - Animate Static Image into Moving Video"
+                    width={768}
+                    height={428}
+                    loading="lazy"
+                    decoding="async"
                     className="w-full h-full object-cover opacity-90"
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/20" />
@@ -456,8 +470,12 @@ export const HomePage: React.FC = () => {
               <div className="space-y-3">
                 <div className="aspect-video w-full rounded-xl overflow-hidden bg-slate-950 relative border border-slate-800 flex items-center justify-center p-3 group-hover:scale-[1.02] transition-transform">
                   <img
-                    src="https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=600&auto=format&fit=crop&q=80"
+                    src="https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=480&auto=format&fit=crop&fm=webp&q=75"
                     alt="AI Image Studio"
+                    width={480}
+                    height={270}
+                    loading="lazy"
+                    decoding="async"
                     className="w-full h-full object-cover opacity-80"
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/20" />
@@ -631,7 +649,7 @@ export const HomePage: React.FC = () => {
                       {job.name}
                     </div>
                     <div className="text-[10px] text-slate-400">
-                      {formatBytes(job.originalSize)}
+                      {formatBytes(job.processedSize || job.compressedSize || job.originalSize)}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 pt-1">

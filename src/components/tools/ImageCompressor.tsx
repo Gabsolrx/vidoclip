@@ -3,7 +3,11 @@ import { DropZone } from '../common/DropZone';
 import { useApp } from '../../context/AppContext';
 import { compressSingleImage, createZipArchive } from '../../services/imageProcessor';
 import { formatBytes } from '../../services/videoProcessor';
-import { saveMediaBlob } from '../../services/mediaStorage';
+import {
+  saveMediaBlob,
+  saveFileToPhoneGallery,
+  triggerReliableDownload,
+} from '../../services/mediaStorage';
 
 interface ImageJobItem {
   id: string;
@@ -38,6 +42,7 @@ export const ImageCompressor: React.FC = () => {
   const [scalePercent, setScalePercent] = useState<number>(100);
   const [maxWidth, setMaxWidth] = useState<number>(0); // 0 = no max width cap
   const [targetSizeKB, setTargetSizeKB] = useState<number>(0); // 0 = disabled
+  const [targetSizeUnit, setTargetSizeUnit] = useState<'KB' | 'MB'>('KB');
 
   const [selectedCompareId, setSelectedCompareId] = useState<string | null>(null);
   const [isCompressingAll, setIsCompressingAll] = useState<boolean>(false);
@@ -188,15 +193,38 @@ export const ImageCompressor: React.FC = () => {
     }
   };
 
-  const handleDownloadSingle = (item: ImageJobItem) => {
-    if (!item.compressedUrl) return;
-    const a = document.createElement('a');
-    a.href = item.compressedUrl;
-    a.download = item.filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    addToast('success', 'Image Downloaded', `Saved ${item.filename}`);
+  const handleDownloadSingle = async (item: ImageJobItem) => {
+    if (!item.compressedBlob) return;
+    const ok = await triggerReliableDownload({
+      blob: item.compressedBlob,
+      filename: item.filename,
+      mimeType: item.compressedBlob.type || 'image/webp',
+    });
+    if (ok) {
+      addToast('success', 'Image Downloaded', `Saved ${item.filename}`);
+    } else {
+      addToast('error', 'Download Failed', 'Could not download compressed image.');
+    }
+  };
+
+  const handleSaveToGallerySingle = async (item: ImageJobItem) => {
+    if (!item.compressedBlob) return;
+    try {
+      const mode = await saveFileToPhoneGallery({
+        blob: item.compressedBlob,
+        filename: item.filename,
+        title: item.filename,
+      });
+      addToast(
+        'success',
+        mode === 'shared' ? 'Saved to Gallery / Photos' : 'Saved to Downloads',
+        item.filename
+      );
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        addToast('error', 'Save to Gallery Failed', err?.message || 'Unable to save image.');
+      }
+    }
   };
 
   const handleDownloadZip = async () => {
@@ -212,15 +240,18 @@ export const ImageCompressor: React.FC = () => {
         }))
       );
 
-      const zipUrl = URL.createObjectURL(zipBlob);
-      const a = document.createElement('a');
-      a.href = zipUrl;
-      a.download = `vidoclip_compressed_images_${Date.now()}.zip`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
+      const zipFilename = `vidoclip_compressed_images_${Date.now()}.zip`;
+      const ok = await triggerReliableDownload({
+        blob: zipBlob,
+        filename: zipFilename,
+        mimeType: 'application/zip',
+      });
 
-      addToast('success', 'ZIP Archive Downloaded!', `Packed ${completed.length} compressed images.`);
+      if (ok) {
+        addToast('success', 'ZIP Archive Downloaded!', `Packed ${completed.length} compressed images.`);
+      } else {
+        addToast('error', 'ZIP Download Failed', 'Could not start ZIP download.');
+      }
     } catch {
       addToast('error', 'ZIP Error', 'Failed to generate ZIP archive.');
     } finally {
@@ -423,17 +454,29 @@ export const ImageCompressor: React.FC = () => {
                         {item.status === 'compressing' && (
                           <span className="text-xs text-[#22D3EE] font-bold">Compressing...</span>
                         )}
-                        {item.status === 'completed' && item.compressedUrl && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDownloadSingle(item);
-                            }}
-                            className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white text-xs font-bold shadow-sm transition-all cursor-pointer"
-                          >
-                            Download
-                          </button>
+                        {item.status === 'completed' && item.compressedBlob && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleDownloadSingle(item);
+                              }}
+                              className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-90 text-white text-xs font-bold shadow-sm transition-all cursor-pointer"
+                            >
+                              Download
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleSaveToGallerySingle(item);
+                              }}
+                              className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-sm transition-all cursor-pointer"
+                            >
+                              Gallery
+                            </button>
+                          </>
                         )}
                         <button
                           type="button"
@@ -464,19 +507,28 @@ export const ImageCompressor: React.FC = () => {
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2.5 w-full sm:w-auto">
+                <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
                   {completedItems.length === 1 ? (
-                    <button
-                      type="button"
-                      onClick={() => handleDownloadSingle(completedItems[0])}
-                      className="w-full sm:w-auto px-6 py-3.5 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] text-white font-extrabold rounded-2xl shadow-lg hover:opacity-90 text-xs transition-all cursor-pointer"
-                    >
-                      Download Compressed Image
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadSingle(completedItems[0])}
+                        className="flex-1 sm:flex-none px-5 py-3.5 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] text-white font-extrabold rounded-2xl shadow-lg hover:opacity-90 text-xs transition-all cursor-pointer"
+                      >
+                        Download Compressed Image
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveToGallerySingle(completedItems[0])}
+                        className="flex-1 sm:flex-none px-5 py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold rounded-2xl shadow-lg text-xs transition-all cursor-pointer"
+                      >
+                        Save to Gallery
+                      </button>
+                    </>
                   ) : (
                     <button
                       type="button"
-                      onClick={handleDownloadZip}
+                      onClick={() => void handleDownloadZip()}
                       disabled={isCreatingZip}
                       className="w-full sm:w-auto px-6 py-3.5 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] text-white font-extrabold rounded-2xl shadow-lg hover:opacity-90 text-xs transition-all cursor-pointer shrink-0"
                     >
@@ -572,34 +624,116 @@ export const ImageCompressor: React.FC = () => {
                 </div>
               </div>
 
-              {/* Target KB Size Input (when Target KB mode is active or set) */}
-              <div className="space-y-2">
+              {/* Desired Target Size Controls (Presets + Custom KB/MB Input + Slider) */}
+              <div className="space-y-3 p-3.5 rounded-2xl bg-[#0E1425] border border-white/10">
                 <div className="flex items-center justify-between text-xs font-bold text-[#A6B2C8]">
-                  <span>Target Max File Size (Optional)</span>
+                  <span>Desired Target File Size</span>
                   <span className="text-[#22D3EE]">
-                    {targetSizeKB > 0 ? `Under ${targetSizeKB} KB` : 'Auto'}
+                    {targetSizeKB > 0
+                      ? targetSizeKB >= 1024
+                        ? `Under ${(targetSizeKB / 1024).toFixed(2).replace(/\.00$/, '')} MB`
+                        : `Under ${targetSizeKB} KB`
+                      : 'Auto'}
                   </span>
                 </div>
-                <div className="grid grid-cols-4 gap-1.5">
+
+                <div className="grid grid-cols-3 gap-1.5">
                   {[
                     { label: 'Auto', kb: 0 },
+                    { label: '50 KB', kb: 50 },
                     { label: '100 KB', kb: 100 },
                     { label: '250 KB', kb: 250 },
                     { label: '500 KB', kb: 500 },
+                    { label: '1 MB', kb: 1024 },
                   ].map((opt) => (
                     <button
                       key={opt.kb}
                       type="button"
-                      onClick={() => setTargetSizeKB(opt.kb)}
+                      onClick={() => {
+                        setTargetSizeKB(opt.kb);
+                        if (opt.kb > 0) {
+                          setPresetMode('target');
+                        }
+                      }}
                       className={`py-2 rounded-xl text-xs font-bold border transition cursor-pointer ${
                         targetSizeKB === opt.kb
                           ? 'border-[#22D3EE] bg-cyan-500/20 text-cyan-300'
-                          : 'bg-[#0E1425] text-[#CBD5E1] border-white/10 hover:bg-[#172139]'
+                          : 'bg-[#121A2D] text-[#CBD5E1] border-white/10 hover:bg-[#172139]'
                       }`}
                     >
                       {opt.label}
                     </button>
                   ))}
+                </div>
+
+                {/* Custom exact desired file size input + KB/MB unit switcher */}
+                <div className="flex items-center gap-2 pt-1">
+                  <input
+                    type="number"
+                    min={targetSizeUnit === 'MB' ? 0.1 : 10}
+                    max={targetSizeUnit === 'MB' ? 20 : 20480}
+                    step={targetSizeUnit === 'MB' ? 0.1 : 10}
+                    placeholder={targetSizeUnit === 'MB' ? 'e.g. 1.5' : 'Custom KB (e.g. 150)'}
+                    value={
+                      targetSizeKB > 0
+                        ? targetSizeUnit === 'MB'
+                          ? Number((targetSizeKB / 1024).toFixed(2))
+                          : targetSizeKB
+                        : ''
+                    }
+                    onChange={(e) => {
+                      const raw = parseFloat(e.target.value);
+                      if (!Number.isFinite(raw) || raw <= 0) {
+                        setTargetSizeKB(0);
+                        return;
+                      }
+                      const nextKB =
+                        targetSizeUnit === 'MB'
+                          ? Math.max(10, Math.round(raw * 1024))
+                          : Math.max(10, Math.round(raw));
+                      setTargetSizeKB(nextKB);
+                      setPresetMode('target');
+                    }}
+                    className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-[#080B16] border border-white/15 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400"
+                  />
+                  <div className="flex rounded-xl overflow-hidden border border-white/10 bg-[#080B16] shrink-0">
+                    {(['KB', 'MB'] as const).map((unit) => (
+                      <button
+                        key={unit}
+                        type="button"
+                        onClick={() => setTargetSizeUnit(unit)}
+                        className={`px-3 py-2 text-xs font-bold transition cursor-pointer ${
+                          targetSizeUnit === unit
+                            ? 'bg-cyan-500/25 text-cyan-300'
+                            : 'text-[#A6B2C8] hover:text-white'
+                        }`}
+                      >
+                        {unit}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Continuous slider for fast desired size tuning */}
+                <div className="space-y-1">
+                  <input
+                    type="range"
+                    min={15}
+                    max={2048}
+                    step={5}
+                    value={targetSizeKB > 0 ? Math.min(2048, targetSizeKB) : 250}
+                    onChange={(e) => {
+                      const nextKB = parseInt(e.target.value, 10);
+                      setTargetSizeKB(nextKB);
+                      setPresetMode('target');
+                    }}
+                    className="w-full accent-[#22D3EE] cursor-pointer"
+                  />
+                  <div className="flex justify-between text-[10px] text-[#A6B2C8]">
+                    <span>15 KB (Tiny)</span>
+                    <span>500 KB</span>
+                    <span>2 MB</span>
+                  </div>
                 </div>
               </div>
 

@@ -11,7 +11,11 @@ import {
   VideoMetadata, 
   VideoProcessingProgress 
 } from '../../services/videoProcessor';
-import { saveMediaBlob, saveBlobToPhoneGallery } from '../../services/mediaStorage';
+import {
+  saveMediaBlob,
+  saveFileToPhoneGallery,
+  triggerReliableDownload,
+} from '../../services/mediaStorage';
 
 export const VideoCompressor: React.FC = () => {
   const { addToast, addJob, preferences, freeMaxVideoUploadMB, authToken } = useApp();
@@ -33,6 +37,7 @@ export const VideoCompressor: React.FC = () => {
   const [compressedResult, setCompressedResult] = useState<{
     blob: Blob;
     url: string;
+    serverDownloadUrl?: string;
     compressedSize: number;
     duration: number;
     extension: 'mp4' | 'webm';
@@ -120,6 +125,7 @@ export const VideoCompressor: React.FC = () => {
       let result: {
         blob: Blob;
         url: string;
+        serverDownloadUrl?: string;
         compressedSize: number;
         duration: number;
         extension: 'mp4' | 'webm';
@@ -165,7 +171,7 @@ export const VideoCompressor: React.FC = () => {
         originalSize: videoFile.size,
         compressedSize: result.compressedSize,
         mimeType: result.blob.type || 'video/mp4',
-        downloadUrl: result.url,
+        downloadUrl: result.serverDownloadUrl || result.url,
         status: 'completed',
       });
 
@@ -177,7 +183,7 @@ export const VideoCompressor: React.FC = () => {
       );
 
       if (preferences.autoDownloadOnComplete) {
-        handleDownload(result.url, outFilename);
+        await handleDownload(result.blob, result.serverDownloadUrl, outFilename);
       }
     } catch (err: unknown) {
       if (err instanceof Error && err.message.includes('cancelled')) {
@@ -198,13 +204,20 @@ export const VideoCompressor: React.FC = () => {
     }
   };
 
-  const handleDownload = (url: string, filename: string) => {
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+  const handleDownload = async (
+    blob: Blob,
+    serverDownloadUrl: string | undefined,
+    filename: string
+  ) => {
+    const ok = await triggerReliableDownload({
+      blob,
+      serverUrl: serverDownloadUrl,
+      filename,
+      mimeType: blob.type || 'video/mp4',
+    });
+    if (!ok) {
+      addToast('error', 'Download Failed', 'Could not access compressed video file.');
+    }
   };
 
   const handleReset = () => {
@@ -375,8 +388,9 @@ export const VideoCompressor: React.FC = () => {
                 <div className="flex flex-col sm:flex-row items-center gap-3 pt-2">
                   <button
                     onClick={() =>
-                      handleDownload(
-                        compressedResult.url,
+                      void handleDownload(
+                        compressedResult.blob,
+                        compressedResult.serverDownloadUrl,
                         `compressed_${videoFile.name.replace(/\.[^.]+$/, '')}.${compressedResult.extension}`
                       )
                     }
@@ -388,10 +402,21 @@ export const VideoCompressor: React.FC = () => {
                     onClick={async () => {
                       const outName = `compressed_${videoFile.name.replace(/\.[^.]+$/, '')}.${compressedResult.extension}`;
                       try {
-                        await saveBlobToPhoneGallery(compressedResult.blob, outName, outName);
-                        addToast('success', 'Saved to Gallery / Downloads', outName);
-                      } catch {
-                        // cancelled
+                        const mode = await saveFileToPhoneGallery({
+                          blob: compressedResult.blob,
+                          serverUrl: compressedResult.serverDownloadUrl,
+                          filename: outName,
+                          title: outName,
+                        });
+                        addToast(
+                          'success',
+                          mode === 'shared' ? 'Saved to Gallery / Photos' : 'Saved to Downloads',
+                          outName
+                        );
+                      } catch (err: any) {
+                        if (err?.name !== 'AbortError') {
+                          addToast('error', 'Save to Gallery Failed', err?.message || 'Unable to save video.');
+                        }
                       }
                     }}
                     className="w-full sm:w-auto px-5 py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-2xl transition-all text-sm cursor-pointer"

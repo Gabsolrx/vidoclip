@@ -3,7 +3,7 @@ import { useApp } from '../../context/AppContext';
 import { DropZone } from '../common/DropZone';
 import { SocialPlatformPreset } from '../../types/media';
 import { formatBytes } from '../../services/videoProcessor';
-import { saveMediaBlob } from '../../services/mediaStorage';
+import { saveMediaBlob, saveFileToPhoneGallery, triggerReliableDownload } from '../../services/mediaStorage';
 import { apiFetch } from '../../config/api';
 
 const SOCIAL_PRESETS: SocialPlatformPreset[] = [
@@ -144,6 +144,7 @@ export const SocialResizer: React.FC = () => {
   const [resizedImageSize, setResizedImageSize] = useState<number>(0);
 
   const [resizedVideoUrl, setResizedVideoUrl] = useState<string | null>(null);
+  const [resizedVideoBlob, setResizedVideoBlob] = useState<Blob | null>(null);
   const [resizedVideoSize, setResizedVideoSize] = useState<number>(0);
   const [isProcessing, setIsProcessing] = useState(false);
   const [processingStep, setProcessingStep] = useState('');
@@ -200,6 +201,7 @@ export const SocialResizer: React.FC = () => {
     setResizedImageUrl(null);
     setResizedImageBlob(null);
     setResizedVideoUrl(null);
+    setResizedVideoBlob(null);
     setResizedVideoSize(0);
     setOriginalDimensions(null);
 
@@ -230,6 +232,7 @@ export const SocialResizer: React.FC = () => {
   useEffect(() => {
     if (mediaType === 'video' && resizedVideoUrl) {
       setResizedVideoUrl(null);
+      setResizedVideoBlob(null);
       setResizedVideoSize(0);
     }
   }, [targetWidth, targetHeight, fitMode, bgColor, mediaType]);
@@ -361,27 +364,18 @@ export const SocialResizer: React.FC = () => {
 
   // Download Resized Image
   const handleDownloadImage = async () => {
-    if (!resizedImageUrl || !mediaFile) return;
+    if (!resizedImageBlob || !mediaFile) return;
 
     const ext = imageFormat === 'image/png' ? 'png' : imageFormat === 'image/webp' ? 'webp' : 'jpg';
     const baseName = mediaFile.name.replace(/\.[^/.]+$/, '') || 'social_image';
     const outName = `${baseName}_${targetWidth}x${targetHeight}.${ext}`;
     const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-    const a = document.createElement('a');
-    a.href = resizedImageUrl;
-    a.download = outName;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-
-    if (resizedImageBlob) {
-      await saveMediaBlob(jobId, resizedImageBlob, {
-        filename: outName,
-        mimeType: imageFormat,
-        title: outName,
-      });
-    }
+    await saveMediaBlob(jobId, resizedImageBlob, {
+      filename: outName,
+      mimeType: imageFormat,
+      title: outName,
+    });
 
     addJob({
       id: jobId,
@@ -392,33 +386,92 @@ export const SocialResizer: React.FC = () => {
       mimeType: imageFormat,
       status: 'completed',
       progress: 100,
-      createdAt: Date.now(),
-      downloadUrl: resizedImageUrl,
+      downloadUrl: resizedImageUrl || undefined,
       fileName: outName,
     });
 
-    addToast('success', `Saved ${targetWidth}x${targetHeight} image`, `Downloaded ${outName}`);
+    const ok = await triggerReliableDownload({
+      blob: resizedImageBlob,
+      filename: outName,
+      mimeType: imageFormat,
+    });
+
+    if (ok) {
+      addToast('success', `Saved ${targetWidth}x${targetHeight} image`, `Downloaded ${outName}`);
+    } else {
+      addToast('error', 'Download Failed', 'Could not start image download. Try Save to Gallery.');
+    }
   };
 
-  // Resize & Download Video via Server FFmpeg Endpoint
-  const handleResizeAndDownloadVideo = async () => {
-    if (!mediaFile || mediaType !== 'video') return;
+  const handleSaveToGallery = async () => {
+    if (!mediaFile) return;
+    const baseName = mediaFile.name.replace(/\.[^/.]+$/, '') || 'social_media';
 
-    // If already resized for current settings, download immediately
-    if (resizedVideoUrl) {
-      const baseName = mediaFile.name.replace(/\.[^/.]+$/, '') || 'social_video';
-      const outName = `${baseName}_${targetWidth}x${targetHeight}.mp4`;
-      const a = document.createElement('a');
-      a.href = resizedVideoUrl;
-      a.download = outName;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      addToast('success', 'Resized MP4 Video Downloaded', `Saved ${outName}`);
+    if (mediaType === 'image' && resizedImageBlob) {
+      const ext = imageFormat === 'image/png' ? 'png' : imageFormat === 'image/webp' ? 'webp' : 'jpg';
+      const outName = `${baseName}_${targetWidth}x${targetHeight}.${ext}`;
+      try {
+        const result = await saveFileToPhoneGallery({
+          blob: resizedImageBlob,
+          filename: outName,
+          title: outName,
+        });
+        addToast(
+          'success',
+          result === 'shared' ? 'Saved to Gallery / Photos' : 'Saved to Downloads',
+          outName
+        );
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          addToast('error', 'Save to Gallery Failed', err?.message || 'Unable to save resized image.');
+        }
+      }
       return;
     }
 
-    // Scale down very high pixel targets slightly for ultra-fast video encoding while preserving exact aspect ratio
+    if (mediaType === 'video' && resizedVideoBlob) {
+      const outName = `${baseName}_${targetWidth}x${targetHeight}.mp4`;
+      try {
+        const result = await saveFileToPhoneGallery({
+          blob: resizedVideoBlob,
+          filename: outName,
+          title: outName,
+        });
+        addToast(
+          'success',
+          result === 'shared' ? 'Saved Video to Gallery / Photos' : 'Saved Video to Downloads',
+          outName
+        );
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          addToast('error', 'Save to Gallery Failed', err?.message || 'Unable to save resized video.');
+        }
+      }
+    }
+  };
+
+  // Resize & Download Video via Server FFmpeg Endpoint (raw binary upload for speed + reliability)
+  const handleResizeAndDownloadVideo = async () => {
+    if (!mediaFile || mediaType !== 'video') return;
+
+    const baseName = mediaFile.name.replace(/\.[^/.]+$/, '') || 'social_video';
+    const outName = `${baseName}_${targetWidth}x${targetHeight}.mp4`;
+
+    // If already resized for current settings, trigger reliable download immediately
+    if (resizedVideoBlob) {
+      const ok = await triggerReliableDownload({
+        blob: resizedVideoBlob,
+        filename: outName,
+        mimeType: 'video/mp4',
+      });
+      if (ok) {
+        addToast('success', 'Resized MP4 Video Downloaded', `Saved ${outName}`);
+      } else {
+        addToast('error', 'Download Failed', 'Could not start video download.');
+      }
+      return;
+    }
+
     let encodeW = targetWidth;
     let encodeH = targetHeight;
     const maxVideoDim = 1280;
@@ -429,34 +482,24 @@ export const SocialResizer: React.FC = () => {
     }
 
     setIsProcessing(true);
-    setProcessingStep(`Reading ${mediaFile.name}...`);
+    setProcessingStep(`Uploading & resizing video to ${targetWidth}x${targetHeight} (${fitMode} mode)...`);
 
     try {
-      const base64Video = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-          if (typeof reader.result === 'string') resolve(reader.result);
-          else reject(new Error('Failed to read video file'));
-        };
-        reader.onerror = () => reject(new Error('Failed to read video file'));
-        reader.readAsDataURL(mediaFile);
+      const query = new URLSearchParams({
+        width: String(encodeW),
+        height: String(encodeH),
+        fitMode,
+        bgColor,
       });
 
-      setProcessingStep(`Resizing video to ${targetWidth}x${targetHeight} (${fitMode} mode)...`);
-
-      const response = await apiFetch('/api/media/resize-video', {
+      const response = await apiFetch(`/api/media/resize-video?${query.toString()}`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
+          'Content-Type': mediaFile.type || 'application/octet-stream',
           ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
         },
-        body: JSON.stringify({
-          videoBase64: base64Video,
-          width: encodeW,
-          height: encodeH,
-          fitMode,
-          bgColor,
-        }),
+        body: mediaFile,
+        timeoutMs: 240_000,
       });
 
       if (!response.ok) {
@@ -478,10 +521,9 @@ export const SocialResizer: React.FC = () => {
       const videoUrl = URL.createObjectURL(mp4Blob);
       prevVideoUrlRef.current = videoUrl;
       setResizedVideoUrl(videoUrl);
+      setResizedVideoBlob(mp4Blob);
       setResizedVideoSize(mp4Blob.size);
 
-      const baseName = mediaFile.name.replace(/\.[^/.]+$/, '') || 'social_video';
-      const outName = `${baseName}_${targetWidth}x${targetHeight}.mp4`;
       const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
       await saveMediaBlob(jobId, mp4Blob, {
@@ -489,13 +531,6 @@ export const SocialResizer: React.FC = () => {
         mimeType: 'video/mp4',
         title: outName,
       });
-
-      const a = document.createElement('a');
-      a.href = videoUrl;
-      a.download = outName;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
 
       addJob({
         id: jobId,
@@ -506,9 +541,14 @@ export const SocialResizer: React.FC = () => {
         mimeType: 'video/mp4',
         status: 'completed',
         progress: 100,
-        createdAt: Date.now(),
         downloadUrl: videoUrl,
         fileName: outName,
+      });
+
+      await triggerReliableDownload({
+        blob: mp4Blob,
+        filename: outName,
+        mimeType: 'video/mp4',
       });
 
       addToast('success', 'Video Resized & Downloaded!', `Exported ${outName} (${formatBytes(mp4Blob.size)})`);
@@ -893,28 +933,50 @@ export const SocialResizer: React.FC = () => {
               {/* Action Buttons */}
               <div className="pt-2 flex flex-col sm:flex-row gap-3">
                 {mediaType === 'image' ? (
-                  <button
-                    type="button"
-                    onClick={handleDownloadImage}
-                    disabled={isProcessing || !resizedImageUrl}
-                    className="flex-1 py-4 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-95 text-white font-extrabold rounded-2xl shadow-lg shadow-[#8B5CF6]/25 transition-all text-sm cursor-pointer disabled:opacity-50"
-                  >
-                    Download Resized Image ({targetWidth}x{targetHeight}
-                    {resizedImageSize ? ` • ${formatBytes(resizedImageSize)}` : ''})
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleDownloadImage}
+                      disabled={isProcessing || !resizedImageUrl}
+                      className="flex-1 py-4 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-95 text-white font-extrabold rounded-2xl shadow-lg shadow-[#8B5CF6]/25 transition-all text-sm cursor-pointer disabled:opacity-50"
+                    >
+                      Download Resized Image ({targetWidth}x{targetHeight}
+                      {resizedImageSize ? ` • ${formatBytes(resizedImageSize)}` : ''})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveToGallery}
+                      disabled={isProcessing || !resizedImageBlob}
+                      className="px-6 py-4 bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold rounded-2xl shadow-lg transition-all text-sm cursor-pointer disabled:opacity-50"
+                    >
+                      Save to Gallery
+                    </button>
+                  </>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={handleResizeAndDownloadVideo}
-                    disabled={isProcessing}
-                    className="flex-1 py-4 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-95 text-white font-extrabold rounded-2xl shadow-lg shadow-[#8B5CF6]/25 transition-all text-sm cursor-pointer disabled:opacity-50"
-                  >
-                    {isProcessing
-                      ? processingStep || 'Resizing Video...'
-                      : resizedVideoUrl
-                      ? `Download Resized MP4 Video (${targetWidth}x${targetHeight} • ${formatBytes(resizedVideoSize)})`
-                      : `Resize & Download MP4 Video (${targetWidth}x${targetHeight})`}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleResizeAndDownloadVideo}
+                      disabled={isProcessing}
+                      className="flex-1 py-4 bg-gradient-to-r from-[#8B5CF6] to-[#06B6D4] hover:opacity-95 text-white font-extrabold rounded-2xl shadow-lg shadow-[#8B5CF6]/25 transition-all text-sm cursor-pointer disabled:opacity-50"
+                    >
+                      {isProcessing
+                        ? processingStep || 'Resizing Video...'
+                        : resizedVideoUrl
+                        ? `Download Resized MP4 Video (${targetWidth}x${targetHeight} • ${formatBytes(resizedVideoSize)})`
+                        : `Resize & Download MP4 Video (${targetWidth}x${targetHeight})`}
+                    </button>
+                    {resizedVideoBlob && (
+                      <button
+                        type="button"
+                        onClick={handleSaveToGallery}
+                        disabled={isProcessing}
+                        className="px-6 py-4 bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold rounded-2xl shadow-lg transition-all text-sm cursor-pointer disabled:opacity-50"
+                      >
+                        Save to Gallery
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             </div>

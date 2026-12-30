@@ -140,3 +140,39 @@ export async function apiFetch(pathOrUrl: string, options: ApiFetchOptions = {})
     }
   }
 }
+
+let platformConfigPromise: Promise<Record<string, any> | null> | null = null;
+let platformConfigCachedAt = 0;
+let platformConfigValue: Record<string, any> | null = null;
+
+export async function fetchPlatformConfigCached(
+  forceRefresh: boolean = false
+): Promise<Record<string, any> | null> {
+  const now = Date.now();
+  if (!forceRefresh && platformConfigValue && now - platformConfigCachedAt < 10_000) {
+    return platformConfigValue;
+  }
+  if (!forceRefresh && platformConfigPromise) {
+    return platformConfigPromise;
+  }
+
+  const req = apiFetch('/api/platform/config')
+    .then(async (res) => {
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      if (data) {
+        platformConfigValue = data;
+        platformConfigCachedAt = Date.now();
+      }
+      return data;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (platformConfigPromise === req) {
+        platformConfigPromise = null;
+      }
+    });
+
+  platformConfigPromise = req;
+  return req;
+}

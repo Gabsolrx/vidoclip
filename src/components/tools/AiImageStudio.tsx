@@ -1,6 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
-import { saveMediaBlob, saveBlobToPhoneGallery } from '../../services/mediaStorage';
+import {
+  saveMediaBlob,
+  saveFileToPhoneGallery,
+  triggerReliableDownload,
+  dataUrlToBlobSync,
+} from '../../services/mediaStorage';
 import { AiPromptEnhancer } from '../common/AiPromptEnhancer';
 import { apiFetch } from '../../config/api';
 
@@ -22,6 +27,8 @@ interface GeneratedImage {
   style: string;
   aspectRatio: string;
   dataUrl: string;
+  serverOutputUrl?: string;
+  filename?: string;
   variations: GeneratedVariation[];
   timestamp: number;
 }
@@ -119,10 +126,7 @@ const SAMPLE_PROMPTS = [
   'Minimalist luxury espresso bar interior with sunlit oak counters and ceramic pour-over kettle',
 ];
 
-async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
-  const res = await fetch(dataUrl);
-  return await res.blob();
-}
+// Data URLs are converted synchronously via dataUrlToBlobSync to preserve mobile Share user activation
 
 export const AiImageStudio: React.FC = () => {
   const { navigateTo, addJob, addToast, user, authToken } = useApp();
@@ -298,6 +302,10 @@ export const AiImageStudio: React.FC = () => {
         ? payload.variations
         : [{ dataUrl: payload.dataUrl, mimeType: 'image/png', width: 1024, height: 1024, seed: 0 }];
 
+      const jobId = payload.jobId || `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const cleanName = `AI_${activePrompt.slice(0, 24).replace(/[^a-zA-Z0-9]+/g, '_')}.png`;
+      const serverOutputUrl = typeof payload.outputUrl === 'string' ? payload.outputUrl : undefined;
+
       const newImage: GeneratedImage = {
         id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         prompt: activePrompt,
@@ -308,13 +316,13 @@ export const AiImageStudio: React.FC = () => {
         style: selectedStyle,
         aspectRatio: selectedRatio,
         dataUrl: payload.dataUrl,
+        serverOutputUrl,
+        filename: cleanName,
         variations: vars,
         timestamp: Date.now(),
       };
 
-      const blob = await dataUrlToBlob(payload.dataUrl);
-      const jobId = payload.jobId || `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const cleanName = `AI_${activePrompt.slice(0, 24).replace(/[^a-zA-Z0-9]+/g, '_')}.png`;
+      const blob = dataUrlToBlobSync(payload.dataUrl, 'image/png');
 
       await saveMediaBlob(jobId, blob, {
         filename: cleanName,
@@ -336,7 +344,7 @@ export const AiImageStudio: React.FC = () => {
         processedSize: blob.size,
         mimeType: blob.type || 'image/png',
         status: 'completed',
-        downloadUrl: payload.dataUrl,
+        downloadUrl: serverOutputUrl || payload.dataUrl,
         thumbnail: payload.dataUrl,
       });
 
@@ -351,29 +359,68 @@ export const AiImageStudio: React.FC = () => {
     }
   };
 
-  const handleDownload = () => {
-    if (!activePreviewUrl) return;
-    const a = document.createElement('a');
-    a.href = activePreviewUrl;
-    a.download = `vidoclip-ai-${Date.now()}.png`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    addToast('success', 'Downloaded HD PNG');
+  const getActiveExportDetails = () => {
+    if (!activePreviewUrl || !currentImage) return null;
+    const isPrimary = activeVariationIdx === 0;
+    const filename = isPrimary
+      ? currentImage.filename || `vidoclip-ai-${Date.now()}.png`
+      : `vidoclip-ai-var${activeVariationIdx + 1}-${Date.now()}.png`;
+    let blob: Blob | undefined;
+    try {
+      if (activePreviewUrl.startsWith('data:')) {
+        blob = dataUrlToBlobSync(activePreviewUrl, 'image/png');
+      }
+    } catch {
+      blob = undefined;
+    }
+    return {
+      filename,
+      blob,
+      dataUrl: activePreviewUrl,
+      serverUrl: isPrimary ? currentImage.serverOutputUrl : undefined,
+    };
+  };
+
+  const handleDownload = async () => {
+    const details = getActiveExportDetails();
+    if (!details) return;
+    const ok = await triggerReliableDownload({
+      blob: details.blob,
+      dataUrl: details.dataUrl,
+      serverUrl: details.serverUrl,
+      filename: details.filename,
+      mimeType: 'image/png',
+    });
+    if (ok) {
+      addToast('success', 'Downloaded HD PNG');
+    } else {
+      addToast('error', 'Download Failed', 'Unable to prepare HD PNG download.');
+    }
   };
 
   const handleSaveToGallery = async () => {
-    if (!activePreviewUrl || !currentImage) return;
+    const details = getActiveExportDetails();
+    if (!details || !currentImage) return;
     try {
-      const blob = await dataUrlToBlob(activePreviewUrl);
-      const res = await saveBlobToPhoneGallery(blob, `vidoclip-ai-${Date.now()}.png`, currentImage.prompt);
+      const res = await saveFileToPhoneGallery({
+        blob: details.blob,
+        dataUrl: details.dataUrl,
+        serverUrl: details.serverUrl,
+        filename: details.filename,
+        title: currentImage.prompt,
+      });
       addToast(
         'success',
         res === 'shared' ? 'Ready for Phone Gallery' : 'Saved to Downloads / Gallery',
         res === 'shared' ? 'Tap "Save Image" in the share menu.' : 'Saved directly to device Downloads.'
       );
-    } catch {
-      // ignore user cancel
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      addToast(
+        'error',
+        'Could Not Save to Gallery',
+        err instanceof Error ? err.message : 'Unable to save image to gallery.'
+      );
     }
   };
 
